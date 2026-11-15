@@ -22,7 +22,7 @@
 | 字段 | 值 |
 |---|---|
 | `realm.server_url` | `http://54.255.172.86:9443` |
-| `realm.token` | `jwhCQ82CRclSSeHHcXDvWjO0Cp5fV51dJ0csZtWdg` |
+| `realm.token` | `<REALM_TOKEN:向后端索取,勿写进公开仓库>` |
 | `realm.stun_servers` | `["74.125.250.129:19302","162.159.207.0:3478"]`（**必须 IP,不能域名** — realm 坑） |
 
 ---
@@ -43,7 +43,7 @@
   "tls": { "enabled": true, "server_name": "wrap.local", "insecure": true, "alpn": ["h3"] },
   "realm": {
     "server_url": "http://54.255.172.86:9443",
-    "token": "jwhCQ82CRclSSeHHcXDvWjO0Cp5fV51dJ0csZtWdg",
+    "token": "<REALM_TOKEN:向后端索取,勿写进公开仓库>",
     "realm_id": "m3-tuic-out",
     "stun_servers": ["74.125.250.129:19302","162.159.207.0:3478"]
   }
@@ -59,7 +59,7 @@
   "tls": { "enabled": true, "server_name": "wrap.local", "insecure": true, "alpn": ["h3"] },
   "realm": {
     "server_url": "http://54.255.172.86:9443",
-    "token": "jwhCQ82CRclSSeHHcXDvWjO0Cp5fV51dJ0csZtWdg",
+    "token": "<REALM_TOKEN:向后端索取,勿写进公开仓库>",
     "realm_id": "m5-trojan-out",
     "stun_servers": ["74.125.250.129:19302","162.159.207.0:3478"]
   }
@@ -76,7 +76,7 @@
   "tls": { "enabled": true, "server_name": "wrap.local", "insecure": true, "alpn": ["h3"] },
   "realm": {
     "server_url": "http://54.255.172.86:9443",
-    "token": "jwhCQ82CRclSSeHHcXDvWjO0Cp5fV51dJ0csZtWdg",
+    "token": "<REALM_TOKEN:向后端索取,勿写进公开仓库>",
     "realm_id": "m5-ss-out",
     "stun_servers": ["74.125.250.129:19302","162.159.207.0:3478"]
   }
@@ -95,7 +95,7 @@
   "tls": { "enabled": true, "server_name": "wrap.local", "insecure": true, "alpn": ["h3"] },
   "realm": {
     "server_url": "http://54.255.172.86:9443",
-    "token": "jwhCQ82CRclSSeHHcXDvWjO0Cp5fV51dJ0csZtWdg",
+    "token": "<REALM_TOKEN:向后端索取,勿写进公开仓库>",
     "realm_id": "m5-vmess-out",
     "stun_servers": ["74.125.250.129:19302","162.159.207.0:3478"]
   }
@@ -120,7 +120,7 @@
   },
   "realm": {
     "server_url": "http://54.255.172.86:9443",
-    "token": "jwhCQ82CRclSSeHHcXDvWjO0Cp5fV51dJ0csZtWdg",
+    "token": "<REALM_TOKEN:向后端索取,勿写进公开仓库>",
     "realm_id": "m5-reality-out",
     "stun_servers": ["74.125.250.129:19302","162.159.207.0:3478"],
     "wrap_tls": { "enabled": true, "server_name": "wrap.local", "insecure": true, "alpn": ["h3"] }
