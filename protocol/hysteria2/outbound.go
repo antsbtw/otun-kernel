@@ -200,7 +200,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (h *Outbound) InterfaceUpdated() {
-	h.client.CloseWithError(E.New("network changed"))
+	h.client.ResetConnection(E.New("network changed"))
 }
 
 func (h *Outbound) Close() error {
