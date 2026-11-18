@@ -83,6 +83,8 @@ type Client struct {
 	connAccess sync.Mutex
 	conn       *clientQUICConnection
 	pending    *clientOffer
+	// 建连失败冷却(受 connAccess 保护),见 offer_cooldown.go。
+	cooldown offerCooldown
 
 	// v4 连接僵死后的 v6 偏好期截止时刻(UnixNano,0=无),见 realm_stall.go。
 	preferV6Until atomic.Int64
@@ -196,6 +198,11 @@ func (c *Client) offer(ctx context.Context) (*clientQUICConnection, error) {
 			return nil, ctx.Err()
 		}
 	}
+	// 上次建连失败仍在冷却期:直接返回原错误,不发起新建连(见 offer_cooldown.go)。
+	if err := c.cooldown.active(time.Now()); err != nil {
+		c.connAccess.Unlock()
+		return nil, err
+	}
 	// A pending offer is shared by concurrent callers. Do not derive offerCtx
 	// from the foreground request ctx: a timed-out request must stop waiting for
 	// the shared result, but it must not tear down the background QUIC dial that
@@ -229,6 +236,7 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 
 	discardErr := err
 	shouldDiscard := false
+	var cooldown time.Duration
 	c.connAccess.Lock()
 	if pending.discarded {
 		shouldDiscard = true
@@ -241,6 +249,9 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 		pending.err = err
 		if err == nil {
 			c.conn = conn
+			c.cooldown.reset()
+		} else {
+			cooldown = c.cooldown.failed(time.Now(), err)
 		}
 	}
 	if c.pending == pending {
@@ -251,6 +262,9 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 
 	if shouldDiscard && conn != nil {
 		conn.closeWithError(discardErr)
+	}
+	if cooldown > 0 && c.logger != nil {
+		c.logger.Warn("hysteria2: dial failed, no new dial for ", cooldown, ": ", err)
 	}
 }
 
@@ -407,6 +421,12 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 	obs.PunchSucceeded(winner.family, result)
 	sourcePort := M.SocksaddrFromNet(winner.conn.LocalAddr()).Port
 	conn, err := c.realmHandshake(ctx, winner.conn, M.SocksaddrFromNetIP(result.PeerAddr), winner.family, obs)
+	if err != nil && isAuthError(err) {
+		// 认证被拒说明直连路径是通的(已收到节点的 HTTP 回包):不计直连失败、不回退中继。
+		// 否则每次 404 都要再走一遍中继拿同一个 404,连续两次后还会进入中继偏好期、跳过打洞,
+		// 节点那边却仍在按打洞等待(11-17 节点日志打洞全超时、recv_count: 0)。
+		return nil, nil, err
+	}
 	if err != nil {
 		failures := c.relayFallback.handshakeFailed(time.Now())
 		c.realmWarn("realm: handshake failed after punch (", failures, " consecutive, family ", winner.family, ", source port ", sourcePort, "): ", err)
@@ -726,7 +746,7 @@ func (c *Client) authenticateAndWrap(ctx context.Context, packetConn net.PacketC
 			quicConn.CloseWithError(0, "")
 		}
 		packetConn.Close()
-		return nil, E.New("authentication failed, status code: ", response.StatusCode)
+		return nil, &AuthError{StatusCode: response.StatusCode}
 	}
 	authResponse := protocol.AuthResponseFromHeader(response.Header)
 	actualTx := authResponse.Rx
@@ -806,11 +826,25 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	return clientPacketConn, nil
 }
 
+// CloseWithError 永久关闭客户端：之后不再主动重连（空闲重连、中继期直连探测都停）。
+// 只用于出站关闭；网络切换请用 ResetConnection。
 func (c *Client) CloseWithError(err error) error {
 	c.closed.Store(true)
+	c.ResetConnection(err)
+	return nil
+}
+
+// ResetConnection 断开当前连接与进行中的建连、清掉失败冷却，但客户端仍可继续使用。
+//
+// 🔴 网络切换（InterfaceUpdated）原先调的是 CloseWithError，会把 closed 永久置位：
+// 换过一次网之后，空闲超时主动重连（realm_idle_reconnect.go）和走中继期间的
+// 后台直连探测/切回（realm_direct_probe.go）就再也不触发，直到重启内核。
+func (c *Client) ResetConnection(err error) {
 	c.connAccess.Lock()
 	conn := c.conn
 	c.conn = nil
+	// 网络切换 / 出站关闭:清掉冷却,换网后第一个请求立刻重试。
+	c.cooldown.reset()
 	pending := c.pending
 	if pending != nil {
 		pending.discarded = true
@@ -824,7 +858,6 @@ func (c *Client) CloseWithError(err error) error {
 	if conn != nil {
 		conn.closeWithError(err)
 	}
-	return nil
 }
 
 type clientOffer struct {
