@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/sagernet/sing-quic/hysteria2/realm"
 )
 
 // 建连失败冷却（REQ 2026-11-17：账号停用后 14 小时重连 27,711 次）。
@@ -79,4 +81,19 @@ func (s *offerCooldown) active(now time.Time) error {
 
 func (s *offerCooldown) reset() {
 	*s = offerCooldown{}
+}
+
+// reportNodeAuthRejected：住宅面（realm）hy2 节点认证失败时上报 source=node_auth
+// （施工单 K4）。只认 AuthError；会合面 404 realm_not_found 是 StatusError，不在此列。
+// 去重（同一张 token + outbound_tag 5 分钟一次）在 realm.ReportNodeAuthRejected 里。
+// 🔴 不新增日志行，AuthError.Error() 原文不变 —— Windows 靠它识别。
+func (c *Client) reportNodeAuthRejected(err error) {
+	if c.realmOptions == nil {
+		return
+	}
+	var authErr *AuthError
+	if !errors.As(err, &authErr) {
+		return
+	}
+	realm.ReportNodeAuthRejected(c.realmOptions.Token, c.realmOptions.RealmID, c.realmOptions.OutboundTag, authErr.StatusCode, authErr.Error())
 }

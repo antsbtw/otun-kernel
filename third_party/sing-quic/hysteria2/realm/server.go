@@ -59,6 +59,10 @@ type Options struct {
 	// (CLIENT_REQ_2026-10-20 K4):只留 v6 STUN 服务器强制不了 v6,STUN 写的是域名,
 	// v4 照样解析回来,节点也会主动朝 v4 打洞。
 	PunchFamily string
+
+	// OutboundTag 是发起拨号的出站 tag，仅客户端使用：会合面 401/403 与节点认证失败上报时
+	// 填进 outbound_tag（App 靠它判断主、备是否都被拒），见 connect_guard.go。
+	OutboundTag string
 }
 
 const (

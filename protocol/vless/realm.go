@@ -28,6 +28,8 @@ import (
 // kernel layered VLESS itself; that moved down into the overlay so client and
 // node share one VLESS implementation — no kernel-side framing anymore.)
 type realmDialer struct {
+	// outboundTag 是本出站的 tag，拨号时挂进 ctx，供会合面鉴权失败上报（outbound_tag）。
+	outboundTag string
 	realmConfig otunrealmlib.Config
 	realmID     string
 	wrapTLS     tls.Config
@@ -35,7 +37,7 @@ type realmDialer struct {
 	uuid        string
 }
 
-func newRealmDialer(ctx context.Context, logger log.ContextLogger, options option.VLESSOutboundOptions) (*realmDialer, error) {
+func newRealmDialer(ctx context.Context, logger log.ContextLogger, tag string, options option.VLESSOutboundOptions) (*realmDialer, error) {
 	if options.Server != "" || options.ServerPort != 0 {
 		return nil, E.New("realm conflicts with server and server_port")
 	}
@@ -78,6 +80,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 		return nil, err
 	}
 	return &realmDialer{
+		outboundTag: tag,
 		realmConfig: realmConfig,
 		realmID:     options.Realm.RealmID,
 		wrapTLS:     wrapTLS,
@@ -87,6 +90,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 }
 
 func (d *realmDialer) DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	ctx = otunrealmlib.ContextWithOutboundTag(ctx, d.outboundTag)
 	client, err := otunreality.Dial(ctx, otunreality.Options{
 		Realm:   d.realmConfig,
 		RealmID: d.realmID,

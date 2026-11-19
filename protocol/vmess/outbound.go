@@ -46,7 +46,7 @@ type Outbound struct {
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessOutboundOptions) (adapter.Outbound, error) {
 	if options.Realm != nil {
-		realm, err := newRealmDialer(ctx, logger, options)
+		realm, err := newRealmDialer(ctx, logger, tag, options)
 		if err != nil {
 			return nil, err
 		}

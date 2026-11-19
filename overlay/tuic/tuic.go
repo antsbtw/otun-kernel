@@ -34,6 +34,9 @@ type Options struct {
 	Realm realm.Config
 	// RealmID is the slot to connect to.
 	RealmID string
+	// OutboundTag 是发起拨号的出站 tag，供会合面鉴权失败上报（outbound_tag）。
+	// TUIC 惰性打洞的 ctx 来自引擎，不是 Dial 的 ctx，所以在 punchFn 里挂。
+	OutboundTag string
 
 	// TLSConfig is the TUIC TLS client config (caller-built, e.g. via
 	// sing-box's tls.NewClient). Required — TUIC runs over QUIC/TLS.
@@ -109,6 +112,12 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 			// 打洞成功即输出：隧道是否可用由 prober 经真实往返判定，内核不自报 ok。
 			realm.Emit(cfg.Logger, trace)
 			return punched, nil
+		}
+	}
+	if opts.OutboundTag != "" {
+		innerPunch, tag := punchFn, opts.OutboundTag
+		punchFn = func(ctx context.Context, cfg realm.Config, realmID string) (*realm.PunchedConn, error) {
+			return innerPunch(realm.ContextWithOutboundTag(ctx, tag), cfg, realmID)
 		}
 	}
 	lazy := underlay.NewLazyDialer(opts.Realm, opts.RealmID, punchFn)

@@ -30,7 +30,7 @@ func tuicTLSServerAddress(options option.TUICOutboundOptions) (string, error) {
 // newRealmClient stands up a TUIC-over-realm client (overlay/tuic) for the
 // realm branch of NewOutbound. tlsConfig is the SAME caller-built TUIC TLS
 // config the non-realm path uses; the punch is invisible to the engine.
-func newRealmClient(ctx context.Context, logger log.ContextLogger, options option.TUICOutboundOptions, tlsConfig aTLS.Config) (*otuntuic.Client, error) {
+func newRealmClient(ctx context.Context, logger log.ContextLogger, tag string, options option.TUICOutboundOptions, tlsConfig aTLS.Config) (*otuntuic.Client, error) {
 	userUUID, err := uuid.FromString(options.UUID)
 	if err != nil {
 		return nil, E.Cause(err, "invalid uuid")
@@ -42,6 +42,7 @@ func newRealmClient(ctx context.Context, logger log.ContextLogger, options optio
 	return otuntuic.Dial(ctx, otuntuic.Options{
 		Realm:             realmConfig,
 		RealmID:           options.Realm.RealmID,
+		OutboundTag:       tag,
 		TLSConfig:         tlsConfig,
 		UUID:              userUUID,
 		Password:          options.Password,

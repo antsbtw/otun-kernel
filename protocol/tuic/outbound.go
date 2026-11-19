@@ -61,7 +61,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	if options.Realm != nil {
-		realmClient, err := newRealmClient(ctx, logger, options, tlsConfig)
+		realmClient, err := newRealmClient(ctx, logger, tag, options, tlsConfig)
 		if err != nil {
 			return nil, err
 		}

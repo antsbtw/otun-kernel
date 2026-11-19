@@ -1,0 +1,377 @@
+package realm
+
+// connect_guard.go —— 客户端 /connect 的鉴权失败上报、按 token 冷却、503 退避。
+//
+// 规则事实源：OTun-M-realm2/doc/backend/Question/BACKEND_FINAL_2026-11-19_CONNECT_TICKET_TOKEN.md
+// 第 3 节；施工单 WORKORDER_RENDEZVOUS_AUTH_REJECT_2026-11-19.md K1–K5。
+//
+// ★ 收口点是 ControlClient.Connect：hy2（client.go）和五协议（kernel transport/realm/punch.go）
+// 都经由它发 /connect，所以两条路径一处覆盖。五协议每次拨号都新建 ControlClient，
+// 冷却 / 退避状态因此放在包级，不挂在实例上。
+//
+// 🔴 只作用于客户端的 Connect。Register / Heartbeat / ConnectResponse / Events（egress 端）
+// 不经过这里，行为与改动前逐字节一致。
+//
+// 🔴 token 原文只用来算 sha256，不进日志、不进事件、不当 map 键。
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing/common/logger"
+)
+
+const (
+	// AuthRejectCooldown：会合面 401/403 后同一张 token 不再发 /connect 的时长；
+	// 同时也是 node_auth 上报的去重窗口。
+	AuthRejectCooldown = 5 * time.Minute
+
+	rateLimitBackoffMin = time.Second
+	rateLimitBackoffMax = 30 * time.Second
+
+	// 冷却表清扫：闲置超过 guardIdleTTL 且不在冷却期、没有请求在途的条目删掉。
+	// 删掉一条「已放行」的条目只意味着下次那张 token 再串行探一次，无副作用。
+	guardIdleTTL       = 10 * time.Minute
+	guardSweepInterval = time.Minute
+)
+
+const (
+	AuthRejectSourceRendezvous = "rendezvous"
+	AuthRejectSourceNodeAuth   = "node_auth"
+)
+
+// AuthRejectEvent 是交给 App 的一条鉴权失败记录（定稿 §3.1 字段 + source）。
+// 字段只增不改；JSON 名就是对外契约。
+type AuthRejectEvent struct {
+	Source      string `json:"source"`
+	RealmID     string `json:"realm_id"`
+	OutboundTag string `json:"outbound_tag"`
+	Status      int    `json:"status"`
+	Error       string `json:"error"`
+	Message     string `json:"message"`
+	TokenFP     string `json:"token_fp"`
+}
+
+// AuthRejectLogFormat 是 K2 固定日志行（进程模式 / Windows 按它识别）。
+// 🔴 定下后不能改；要改必须先通知三端。message 不进这一行。
+const AuthRejectLogFormat = "realm: rendezvous auth rejected, status code: %d, error: %s, realm_id: %s, outbound_tag: %s, token_fp: %s"
+
+var authRejectHandler atomic.Pointer[func(AuthRejectEvent)]
+
+// SetAuthRejectHandler 注册鉴权失败上报出口；nil 注销。与遥测 sink 完全独立。
+// handler 跑在连接路径上，必须立即返回。
+func SetAuthRejectHandler(handler func(AuthRejectEvent)) {
+	if handler == nil {
+		authRejectHandler.Store(nil)
+		return
+	}
+	authRejectHandler.Store(&handler)
+}
+
+// TokenFingerprint = hex(sha256(token))[:8]，小写。
+func TokenFingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:4])
+}
+
+func tokenKey(token string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(token))
+}
+
+type outboundTagKey struct{}
+
+// ContextWithOutboundTag 把发起拨号的出站 tag 挂进 ctx，供 Connect 上报时取用。
+// 五协议的 realm.Config 是 otun-s 的类型别名，不能加字段，所以 tag 走 ctx。
+func ContextWithOutboundTag(ctx context.Context, tag string) context.Context {
+	if tag == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, outboundTagKey{}, tag)
+}
+
+func OutboundTagFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tag, _ := ctx.Value(outboundTagKey{}).(string)
+	return tag
+}
+
+// nowFunc 可在单测中替换以推进时钟。
+var nowFunc = time.Now
+
+// tokenGate 是一张 token 的状态。
+//
+// ★ admitted=false（首次使用、或刚被 401/403 拒过）时，同一张 token 只放一个请求出去探路，
+// 其余并发调用等它的结果：被拒 → 直接拿同一个错误返回，不再发请求；其他结果 → 全部放行并发。
+// 稳态（admitted=true）下 /connect 照旧并发，不加任何串行等待。
+type tokenGate struct {
+	rejectErr   error
+	rejectUntil time.Time
+	admitted    bool
+	probe       chan struct{}
+	lastUsed    time.Time
+}
+
+type rateLimitGate struct {
+	err     error
+	backoff time.Duration
+	until   time.Time
+}
+
+type nodeAuthKey struct {
+	token [sha256.Size]byte
+	tag   string
+}
+
+var guard = struct {
+	sync.Mutex
+	tokens    map[[sha256.Size]byte]*tokenGate
+	rateLimit map[string]*rateLimitGate
+	nodeAuth  map[nodeAuthKey]time.Time
+	lastSweep time.Time
+}{
+	tokens:    make(map[[sha256.Size]byte]*tokenGate),
+	rateLimit: make(map[string]*rateLimitGate),
+	nodeAuth:  make(map[nodeAuthKey]time.Time),
+}
+
+// sweepLocked 清掉过期条目，防止 map 随 token 轮换无限增长。调用方持 guard 锁。
+func sweepLocked(now time.Time) {
+	if now.Sub(guard.lastSweep) < guardSweepInterval {
+		return
+	}
+	guard.lastSweep = now
+	for key, gate := range guard.tokens {
+		if gate.probe == nil && !now.Before(gate.rejectUntil) && now.Sub(gate.lastUsed) > guardIdleTTL {
+			delete(guard.tokens, key)
+		}
+	}
+	for key, gate := range guard.rateLimit {
+		if now.Sub(gate.until) > guardIdleTTL {
+			delete(guard.rateLimit, key)
+		}
+	}
+	for key, at := range guard.nodeAuth {
+		if now.Sub(at) >= AuthRejectCooldown {
+			delete(guard.nodeAuth, key)
+		}
+	}
+}
+
+func rateLimitKey(serverURL, realmID string) string {
+	return serverURL + "\x00" + realmID
+}
+
+func isAuthRejectStatus(code int) bool {
+	return code == 401 || code == 403
+}
+
+// ConnectCooldown 返回 Connect 此刻会直接返回的冷却错误（token 被拒 / 503 退避），
+// 不在冷却期返回 nil。调用方可在 STUN 之前先问一句，冷却期内省掉 STUN。
+func (c *ControlClient) ConnectCooldown(realmID string) error {
+	now := nowFunc()
+	guard.Lock()
+	defer guard.Unlock()
+	if gate := guard.tokens[tokenKey(c.token)]; gate != nil && gate.rejectErr != nil && now.Before(gate.rejectUntil) {
+		return gate.rejectErr
+	}
+	if gate := guard.rateLimit[rateLimitKey(c.serverURL, realmID)]; gate != nil && gate.err != nil && now.Before(gate.until) {
+		return gate.err
+	}
+	return nil
+}
+
+// guardedConnect 包住一次真正的 /connect 请求 do()。do 返回的 error 会原样作为
+// Connect 的返回值；冷却期内返回的是**上次的同一个错误对象**，不包装、不改措辞。
+func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do func() (*ConnectResponse, error)) (*ConnectResponse, error) {
+	key := tokenKey(c.token)
+	rlKey := rateLimitKey(c.serverURL, realmID)
+	var isProbe bool
+	for {
+		now := nowFunc()
+		guard.Lock()
+		sweepLocked(now)
+		gate := guard.tokens[key]
+		if gate == nil {
+			gate = &tokenGate{}
+			guard.tokens[key] = gate
+		}
+		gate.lastUsed = now
+		if gate.rejectErr != nil && now.Before(gate.rejectUntil) {
+			err := gate.rejectErr
+			guard.Unlock()
+			return nil, err
+		}
+		if rl := guard.rateLimit[rlKey]; rl != nil && rl.err != nil && now.Before(rl.until) {
+			err := rl.err
+			guard.Unlock()
+			return nil, err
+		}
+		if !gate.admitted {
+			if gate.probe != nil {
+				wait := gate.probe
+				guard.Unlock()
+				select {
+				case <-wait:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			gate.probe = make(chan struct{})
+			isProbe = true
+		}
+		guard.Unlock()
+		break
+	}
+
+	response, err := do()
+
+	var statusErr *StatusError
+	if err != nil {
+		statusErr = findStatusError(err)
+	}
+	var report bool
+	now := nowFunc()
+	guard.Lock()
+	gate := guard.tokens[key]
+	if gate == nil {
+		// 只可能是被 sweep 掉了（sweep 不删有探路在途的条目）；补一条。
+		gate = &tokenGate{lastUsed: now}
+		guard.tokens[key] = gate
+	}
+	switch {
+	case err == nil:
+		gate.admitted = true
+		delete(guard.rateLimit, rlKey)
+	case statusErr != nil && isAuthRejectStatus(statusErr.StatusCode):
+		gate.admitted = false
+		// 并发在途的请求可能同时收到 401/403：只有开启冷却的那一次上报。
+		if gate.rejectErr == nil || !now.Before(gate.rejectUntil) {
+			gate.rejectErr = err
+			gate.rejectUntil = now.Add(AuthRejectCooldown)
+			report = true
+		}
+	case statusErr != nil && statusErr.StatusCode == 503:
+		gate.admitted = true
+		rl := guard.rateLimit[rlKey]
+		if rl == nil {
+			rl = &rateLimitGate{}
+			guard.rateLimit[rlKey] = rl
+		}
+		if rl.backoff == 0 {
+			rl.backoff = rateLimitBackoffMin
+		} else {
+			rl.backoff = min(rl.backoff*2, rateLimitBackoffMax)
+		}
+		rl.err = err
+		rl.until = now.Add(rl.backoff)
+	default:
+		// 网络错误、其他状态码：token 没被判定为无效，放行后续并发请求。
+		gate.admitted = true
+	}
+	if isProbe && gate.probe != nil {
+		close(gate.probe)
+		gate.probe = nil
+	}
+	guard.Unlock()
+
+	if report {
+		c.reportRendezvousReject(ctx, realmID, statusErr)
+	}
+	return response, err
+}
+
+func findStatusError(err error) *StatusError {
+	for err != nil {
+		if statusErr, ok := err.(*StatusError); ok {
+			return statusErr
+		}
+		unwrapper, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return nil
+		}
+		err = unwrapper.Unwrap()
+	}
+	return nil
+}
+
+func (c *ControlClient) reportRendezvousReject(ctx context.Context, realmID string, statusErr *StatusError) {
+	handler := authRejectHandler.Load()
+	if handler == nil && c.logger == nil {
+		return
+	}
+	tag := OutboundTagFromContext(ctx)
+	fp := TokenFingerprint(c.token)
+	if c.logger != nil {
+		c.logger.Warn(FormatAuthRejectLog(statusErr.StatusCode, statusErr.ErrorCode, realmID, tag, fp))
+	}
+	if handler != nil {
+		(*handler)(AuthRejectEvent{
+			Source:      AuthRejectSourceRendezvous,
+			RealmID:     realmID,
+			OutboundTag: tag,
+			Status:      statusErr.StatusCode,
+			Error:       statusErr.ErrorCode,
+			Message:     statusErr.Message,
+			TokenFP:     fp,
+		})
+	}
+}
+
+// FormatAuthRejectLog 按 AuthRejectLogFormat 格式化 K2 日志行。
+// 空字段照写（"error: ,"），不省略字段名。
+func FormatAuthRejectLog(status int, errorCode, realmID, outboundTag, tokenFP string) string {
+	var b strings.Builder
+	b.WriteString("realm: rendezvous auth rejected, status code: ")
+	b.WriteString(strconv.Itoa(status))
+	b.WriteString(", error: ")
+	b.WriteString(errorCode)
+	b.WriteString(", realm_id: ")
+	b.WriteString(realmID)
+	b.WriteString(", outbound_tag: ")
+	b.WriteString(outboundTag)
+	b.WriteString(", token_fp: ")
+	b.WriteString(tokenFP)
+	return b.String()
+}
+
+// ReportNodeAuthRejected 上报 hy2 节点认证失败（source=node_auth）。
+// 同一张 token、同一个 outbound_tag 在 AuthRejectCooldown 内只报一次。
+// 未注册上报出口时什么都不做（不记去重、不序列化）。
+func ReportNodeAuthRejected(token, realmID, outboundTag string, status int, message string) {
+	handler := authRejectHandler.Load()
+	if handler == nil {
+		return
+	}
+	key := nodeAuthKey{token: tokenKey(token), tag: outboundTag}
+	now := nowFunc()
+	guard.Lock()
+	sweepLocked(now)
+	if last, ok := guard.nodeAuth[key]; ok && now.Sub(last) < AuthRejectCooldown {
+		guard.Unlock()
+		return
+	}
+	guard.nodeAuth[key] = now
+	guard.Unlock()
+	(*handler)(AuthRejectEvent{
+		Source:      AuthRejectSourceNodeAuth,
+		RealmID:     realmID,
+		OutboundTag: outboundTag,
+		Status:      status,
+		Message:     message,
+		TokenFP:     TokenFingerprint(token),
+	})
+}
+
+// SetLogger 设置 K2 日志行的输出口；nil = 不打日志（回调照常）。
+func (c *ControlClient) SetLogger(l logger.Logger) {
+	c.logger = l
+}

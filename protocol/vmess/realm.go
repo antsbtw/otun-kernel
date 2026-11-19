@@ -21,6 +21,8 @@ import (
 // punches its own hole. VMess needs no inner TLS; the only TLS is the outer
 // WrapStream (QUIC) TLS.
 type realmDialer struct {
+	// outboundTag 是本出站的 tag，拨号时挂进 ctx，供会合面鉴权失败上报（outbound_tag）。
+	outboundTag string
 	realmConfig otunrealmlib.Config
 	realmID     string
 	wrapTLS     tls.Config
@@ -29,7 +31,7 @@ type realmDialer struct {
 	alterID     int
 }
 
-func newRealmDialer(ctx context.Context, logger log.ContextLogger, options option.VMessOutboundOptions) (*realmDialer, error) {
+func newRealmDialer(ctx context.Context, logger log.ContextLogger, tag string, options option.VMessOutboundOptions) (*realmDialer, error) {
 	if options.Server != "" || options.ServerPort != 0 {
 		return nil, E.New("realm conflicts with server and server_port")
 	}
@@ -55,6 +57,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 		return nil, err
 	}
 	return &realmDialer{
+		outboundTag: tag,
 		realmConfig: realmConfig,
 		realmID:     options.Realm.RealmID,
 		wrapTLS:     wrapTLS,
@@ -65,6 +68,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 }
 
 func (d *realmDialer) DialConn(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	ctx = otunrealmlib.ContextWithOutboundTag(ctx, d.outboundTag)
 	overlayConn, err := otunvmess.Dial(ctx, otunvmess.Options{
 		Realm:    d.realmConfig,
 		RealmID:  d.realmID,

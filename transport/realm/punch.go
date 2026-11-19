@@ -66,6 +66,12 @@ type (
 	PunchedConn = otunsrealm.PunchedConn
 )
 
+// ContextWithOutboundTag 把发起拨号的出站 tag 挂进 ctx：会合面 /connect 返回 401/403 时
+// 上报的 outbound_tag 从这里取（Config 是 otun-s 的别名，加不了字段）。
+func ContextWithOutboundTag(ctx context.Context, tag string) context.Context {
+	return squic.ContextWithOutboundTag(ctx, tag)
+}
+
 // Punch performs the full client-side rendezvous + hole-punch for realmID and
 // returns a raw, punched PacketConn. On failure the caller falls back to relay
 // (out of scope here) or retries; all sockets are closed before returning an
@@ -148,6 +154,13 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 		trace.Fail(FailStageRendezvous, err)
 		return nil, err
 	}
+	control.SetLogger(cfg.Logger)
+	// 会合面鉴权冷却 / 503 退避期内 /connect 必然直接失败（connect_guard.go）：
+	// 先问一句，省掉开 socket 和 STUN。错误包装与下方 Connect 失败一致。
+	if err := control.ConnectCooldown(realmID); err != nil {
+		trace.Fail(FailStageRendezvous, err)
+		return nil, E.Cause(err, "realm connect")
+	}
 
 	families, err := openFamilies(ctx, cfg)
 	if err != nil {
@@ -183,7 +196,7 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 	if err != nil {
 		closeSurviving()
 		// ★ 鉴权 404（该账号没被分配到这个节点）在这里被归成 rendezvous，
-		// 再由 classifyError 细分成 not_assigned —— 与「凭证错」区分开。
+		// 再由 classifyError 细分（K6）：404 → rendezvous_not_found，401/403 → rendezvous_auth_rejected。
 		trace.Fail(FailStageRendezvous, err)
 		return nil, E.Cause(err, "realm connect")
 	}
@@ -285,6 +298,7 @@ func dialRelayOnly(ctx context.Context, cfg Config, realmID string, trace *Trace
 		trace.Fail(FailStageRendezvous, err)
 		return nil, err
 	}
+	control.SetLogger(cfg.Logger)
 	metadata, err := squic.GeneratePunchMetadata()
 	if err != nil {
 		trace.Fail(FailStageRendezvous, err)

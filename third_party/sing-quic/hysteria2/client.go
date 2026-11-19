@@ -147,6 +147,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		if err != nil {
 			return nil, E.Cause(err, "create control client")
 		}
+		controlClient.SetLogger(options.Logger)
 	}
 	var serverPorts []uint16
 	if len(options.ServerPorts) > 0 {
@@ -263,6 +264,9 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 	if shouldDiscard && conn != nil {
 		conn.closeWithError(discardErr)
 	}
+	if !shouldDiscard && err != nil {
+		c.reportNodeAuthRejected(err)
+	}
 	if cooldown > 0 && c.logger != nil {
 		c.logger.Warn("hysteria2: dial failed, no new dial for ", cooldown, ": ", err)
 	}
@@ -347,6 +351,11 @@ type realmRelayFallback struct {
 func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clientQUICConnection, *realmRelayFallback, error) {
 	obs := c.newDialObserver()
 	defer obs.Finish()
+	// 会合面鉴权冷却 / 503 退避期内 /connect 必然直接失败：先问一句，省掉 STUN。
+	if err := c.controlClient.ConnectCooldown(c.realmOptions.RealmID); err != nil {
+		obs.Failed("rendezvous", err)
+		return nil, nil, E.Cause(err, "realm connect")
+	}
 	families, err := c.realmOpenFamilies(ctx)
 	if err != nil {
 		obs.Failed("stun", err)
@@ -369,7 +378,7 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 		obs.Failed("rendezvous", err)
 		return nil, nil, E.Cause(err, "generate punch metadata")
 	}
-	response, err := c.controlClient.Connect(ctx, c.realmOptions.RealmID, localAddresses, localMetadata)
+	response, err := c.controlClient.Connect(realm.ContextWithOutboundTag(ctx, c.realmOptions.OutboundTag), c.realmOptions.RealmID, localAddresses, localMetadata)
 	if err != nil {
 		closeSurviving()
 		obs.Failed("rendezvous", err)
@@ -455,7 +464,7 @@ func (c *Client) offerNewRealmRelay(ctx context.Context, fallback *realmRelayFal
 		obs.Failed("rendezvous", err)
 		return nil, E.Cause(err, "generate punch metadata")
 	}
-	response, err := c.controlClient.Connect(ctx, c.realmOptions.RealmID, fallback.localAddresses, localMetadata)
+	response, err := c.controlClient.Connect(realm.ContextWithOutboundTag(ctx, c.realmOptions.OutboundTag), c.realmOptions.RealmID, fallback.localAddresses, localMetadata)
 	if err != nil {
 		obs.Failed("rendezvous", err)
 		return nil, E.Cause(err, "realm connect")

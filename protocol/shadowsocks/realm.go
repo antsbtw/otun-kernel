@@ -23,6 +23,8 @@ import (
 // (otun-s uses sing-shadowsocks v1) — a cross-version mismatch decodes the
 // request but fails the response AEAD framing (real-device-only pitfall).
 type realmDialer struct {
+	// outboundTag 是本出站的 tag，拨号时挂进 ctx，供会合面鉴权失败上报（outbound_tag）。
+	outboundTag string
 	realmConfig otunrealmlib.Config
 	realmID     string
 	wrapTLS     tls.Config
@@ -30,7 +32,7 @@ type realmDialer struct {
 	password    string
 }
 
-func newRealmDialer(ctx context.Context, logger log.ContextLogger, options option.ShadowsocksOutboundOptions) (*realmDialer, error) {
+func newRealmDialer(ctx context.Context, logger log.ContextLogger, tag string, options option.ShadowsocksOutboundOptions) (*realmDialer, error) {
 	if options.Server != "" || options.ServerPort != 0 {
 		return nil, E.New("realm conflicts with server and server_port")
 	}
@@ -59,6 +61,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 		return nil, err
 	}
 	return &realmDialer{
+		outboundTag: tag,
 		realmConfig: realmConfig,
 		realmID:     options.Realm.RealmID,
 		wrapTLS:     wrapTLS,
@@ -68,6 +71,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 }
 
 func (d *realmDialer) DialConn(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	ctx = otunrealmlib.ContextWithOutboundTag(ctx, d.outboundTag)
 	overlayConn, err := otunss.Dial(ctx, otunss.Options{
 		Realm:    d.realmConfig,
 		RealmID:  d.realmID,

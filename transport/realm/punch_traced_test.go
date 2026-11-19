@@ -100,7 +100,7 @@ func TestPunchTracedNilTraceParameterValidation(t *testing.T) {
 }
 
 // TestPunchTracedFailStageRendezvous：节点没注册 → 会合面 404 →
-// fail_stage=rendezvous，error_code=not_assigned（「没分配」不是「凭证错」）。
+// fail_stage=rendezvous，error_code=rendezvous_not_found（K6：节点没注册，与「没分配」「凭证错」都分开）。
 func TestPunchTracedFailStageRendezvous(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping network integration test in -short")

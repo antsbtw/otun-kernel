@@ -96,7 +96,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Realm != nil {
 		// VLESS framing now lives in overlay/reality, so the realm path needs no
 		// kernel-side vless.Client — overlay.DialConn writes the request header.
-		outbound.realm, err = newRealmDialer(ctx, logger, options)
+		outbound.realm, err = newRealmDialer(ctx, logger, tag, options)
 		if err != nil {
 			return nil, err
 		}

@@ -12,8 +12,8 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 
-	otunrealmlib "github.com/sagernet/sing-box/transport/realm"
 	otuntrojan "github.com/sagernet/sing-box/overlay/trojan"
+	otunrealmlib "github.com/sagernet/sing-box/transport/realm"
 )
 
 // realmDialer holds the parameters to stand up a FRESH Trojan-over-realm conn
@@ -22,6 +22,8 @@ import (
 // its own hole. This dialer captures the immutable config; DialConn does the
 // per-call punch + wrap + Trojan header.
 type realmDialer struct {
+	// outboundTag 是本出站的 tag，拨号时挂进 ctx，供会合面鉴权失败上报（outbound_tag）。
+	outboundTag string
 	realmConfig otunrealmlib.Config
 	realmID     string
 	wrapTLS     tls.Config
@@ -33,7 +35,7 @@ type realmDialer struct {
 // carries TLS, so there is no inner Trojan TLS. The `tls` block builds that
 // OUTER WrapStream TLS (ALPN should match the egress node's WrapStream listener,
 // e.g. "h3").
-func newRealmDialer(ctx context.Context, logger log.ContextLogger, options option.TrojanOutboundOptions) (*realmDialer, error) {
+func newRealmDialer(ctx context.Context, logger log.ContextLogger, tag string, options option.TrojanOutboundOptions) (*realmDialer, error) {
 	if options.Server != "" || options.ServerPort != 0 {
 		return nil, E.New("realm conflicts with server and server_port")
 	}
@@ -62,6 +64,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 		return nil, err
 	}
 	return &realmDialer{
+		outboundTag: tag,
 		realmConfig: realmConfig,
 		realmID:     options.Realm.RealmID,
 		wrapTLS:     wrapTLS,
@@ -73,6 +76,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, options optio
 // destination. The returned net.Conn owns the punched hole + WrapStream and
 // closing it tears everything down (otuntrojan.Conn.Close closes the wrap).
 func (d *realmDialer) DialConn(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	ctx = otunrealmlib.ContextWithOutboundTag(ctx, d.outboundTag)
 	overlayConn, err := otuntrojan.Dial(ctx, otuntrojan.Options{
 		Realm:    d.realmConfig,
 		RealmID:  d.realmID,

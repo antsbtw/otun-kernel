@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/sagernet/sing-quic/hysteria2"
 	squic "github.com/sagernet/sing-quic/hysteria2/realm"
 )
 
@@ -33,6 +34,15 @@ const (
 	// 后者说明"分配了但凭证不对"，指向完全不同的处理。
 	// 混在一起会让未分配的健康节点在面板上显示成不可达。
 	ErrCodeNotAssigned = "not_assigned"
+
+	// 会合面 /connect 的结构化失败（施工单 K6，定稿 §3.4）。与节点侧失败分开：
+	//   rendezvous_auth_rejected：会合面 401/403（凭证无效 / 账号停用）—— 走账号流程；
+	//   rendezvous_not_found    ：会合面 404 realm_not_found（节点没注册）—— 节点故障，交主备切换；
+	//   rendezvous_rate_limited ：会合面 503（限流）。
+	// 改前分别是 auth_failure / not_assigned / http_status。
+	ErrCodeRendezvousAuthRejected = "rendezvous_auth_rejected"
+	ErrCodeRendezvousNotFound     = "rendezvous_not_found"
+	ErrCodeRendezvousRateLimited  = "rendezvous_rate_limited"
 )
 
 // classifyError 按最具体优先匹配。顺序有意义：先匹配具体成因，
@@ -56,12 +66,22 @@ func classifyError(err error) string {
 	if errors.As(err, &statusErr) {
 		switch {
 		case statusErr.StatusCode == 404:
-			return ErrCodeNotAssigned
+			return ErrCodeRendezvousNotFound
 		case statusErr.StatusCode == 401, statusErr.StatusCode == 403:
-			return ErrCodeAuthFailure
+			return ErrCodeRendezvousAuthRejected
+		case statusErr.StatusCode == 503:
+			return ErrCodeRendezvousRateLimited
 		case statusErr.StatusCode > 0:
 			return ErrCodeHTTPStatus
 		}
+	}
+	// hy2 节点认证失败（数据面握手回非 200）：404 = 该账号没分配到这个节点。
+	var authErr *hysteria2.AuthError
+	if errors.As(err, &authErr) {
+		if authErr.StatusCode == 404 {
+			return ErrCodeNotAssigned
+		}
+		return ErrCodeAuthFailure
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
@@ -85,8 +105,15 @@ func classifyError(err error) string {
 	//   hy2  ：authentication failed, status code: 404
 	//   五协议：control 404/realm_not_found: realm not registered
 	// 类型判断（上面的 StatusError）是主路径，这里是错误被扁平化后的兜底。
-	case strings.Contains(msg, "status code: 404"), strings.Contains(msg, "status code 404"),
-		strings.Contains(msg, "control 404/"), strings.Contains(msg, "realm_not_found"):
+	//
+	// 会合面的扁平化措辞（control <code>/...）先于节点措辞判，与上面的类型判断同一归类。
+	case strings.Contains(msg, "control 404/"), strings.Contains(msg, "realm_not_found"):
+		return ErrCodeRendezvousNotFound
+	case strings.Contains(msg, "control 401/"), strings.Contains(msg, "control 403/"):
+		return ErrCodeRendezvousAuthRejected
+	case strings.Contains(msg, "control 503/"):
+		return ErrCodeRendezvousRateLimited
+	case strings.Contains(msg, "status code: 404"), strings.Contains(msg, "status code 404"):
 		return ErrCodeNotAssigned
 	case strings.Contains(msg, "unauthorized"), strings.Contains(msg, "forbidden"), strings.Contains(msg, "auth"):
 		return ErrCodeAuthFailure

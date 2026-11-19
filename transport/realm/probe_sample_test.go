@@ -112,13 +112,13 @@ func TestProbeTraceRealPathFiveProtocols(t *testing.T) {
 			realm.Emit(cap, trace)
 
 			out := cap.traceLine(t)
-			// 归因必须正确：节点没注册 → 会合面 404 → rendezvous + not_assigned。
+			// 归因必须正确：节点没注册 → 会合面 404 → rendezvous + rendezvous_not_found（K6）。
 			if out["fail_stage"] != string(realm.FailStageRendezvous) {
 				t.Errorf("fail_stage = %v, want rendezvous", out["fail_stage"])
 			}
-			if out["error_code"] != realm.ErrCodeNotAssigned {
-				t.Errorf("error_code = %v, want %s（「没分配」不是「凭证错」）",
-					out["error_code"], realm.ErrCodeNotAssigned)
+			if out["error_code"] != realm.ErrCodeRendezvousNotFound {
+				t.Errorf("error_code = %v, want %s（节点没注册，不是「没分配」也不是「凭证错」）",
+					out["error_code"], realm.ErrCodeRendezvousNotFound)
 			}
 			if out["tunnel_established"] != false {
 				t.Errorf("tunnel_established = %v, want false", out["tunnel_established"])

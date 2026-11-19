@@ -3,40 +3,45 @@ package realm
 // probe_errcode_test.go —— 归类一致性回归。
 //
 // 🔴 本文件守的是本轮的立身之本：**同一种失败，六协议必须归成同一个 error_code**。
+// （K6 2026-11-19：会合面失败与节点失败拆成不同码，见 TestClassify404SplitsRendezvousFromNode。）
 // 2026-07-30 T5 实测发现原版只认 hy2 的 404 措辞，五协议的 404 被归成 unknown ——
 // 面板上会显示成两类问题，而实际是一类（节点没分配给这个账号）。
 
 import (
 	"testing"
 
+	"github.com/sagernet/sing-quic/hysteria2"
 	squic "github.com/sagernet/sing-quic/hysteria2/realm"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-// TestClassify404IsSameCodeAcrossBothPaths 是「一把尺子」的直接断言：
-// hy2 路径与五协议路径对同一个 404，必须给出同一个 error_code。
-func TestClassify404IsSameCodeAcrossBothPaths(t *testing.T) {
-	// hy2 路径：squic/hysteria2/client.go:510 的措辞。
-	hy2Err := E.New("authentication failed, status code: 404")
-	// 五协议路径：会合面控制客户端返回的结构化错误（control.go StatusError）。
-	fiveErr := E.Cause(&squic.StatusError{
+// TestClassify404SplitsRendezvousFromNode：施工单 K6 起，会合面 404（节点没注册，节点故障）
+// 和 hy2 节点认证 404（账号没分配到这个节点）**刻意**归成两个码 —— 前者交主备切换，
+// 后者走账号流程，混在一起 App 和遥测都分不开。
+// 同一种失败在两条路径上仍归同一码：会合面 404 不论来自 hy2 还是五协议都是 StatusError。
+func TestClassify404SplitsRendezvousFromNode(t *testing.T) {
+	nodeErr := E.Cause(&hysteria2.AuthError{StatusCode: 404}, "realm handshake")
+	rendezvousErr := E.Cause(&squic.StatusError{
 		StatusCode: 404,
 		ErrorCode:  "realm_not_found",
 		Message:    "realm not registered",
 	}, "connect")
-
-	hy2Code := classifyError(hy2Err)
-	fiveCode := classifyError(fiveErr)
-
-	if hy2Code != ErrCodeNotAssigned {
-		t.Errorf("hy2 404 归类 = %q, want %q", hy2Code, ErrCodeNotAssigned)
+	if got := classifyError(nodeErr); got != ErrCodeNotAssigned {
+		t.Errorf("hy2 节点 AuthError 404 归类 = %q, want %q", got, ErrCodeNotAssigned)
 	}
-	if fiveCode != ErrCodeNotAssigned {
-		t.Errorf("五协议 404 归类 = %q, want %q（原文：%s）", fiveCode, ErrCodeNotAssigned, fiveErr)
+	if got := classifyError(rendezvousErr); got != ErrCodeRendezvousNotFound {
+		t.Errorf("会合面 404 归类 = %q, want %q（原文：%s）", got, ErrCodeRendezvousNotFound, rendezvousErr)
 	}
-	if hy2Code != fiveCode {
-		t.Errorf("🔴 同一种失败归成了两个 code：hy2=%q 五协议=%q —— 这就是两把尺子",
-			hy2Code, fiveCode)
+	// AuthError 原文不准改（Windows 按子串识别）。
+	if msg := (&hysteria2.AuthError{StatusCode: 404}).Error(); msg != "authentication failed, status code: 404" {
+		t.Errorf("AuthError.Error() = %q, 原文被改了", msg)
+	}
+	// 扁平化后的节点措辞仍走兜底，结果一致。
+	if got := classifyError(E.New("authentication failed, status code: 404")); got != ErrCodeNotAssigned {
+		t.Errorf("扁平化 hy2 404 归类 = %q, want %q", got, ErrCodeNotAssigned)
+	}
+	if got := classifyError(E.Cause(&hysteria2.AuthError{StatusCode: 401}, "x")); got != ErrCodeAuthFailure {
+		t.Errorf("hy2 节点 AuthError 401 归类 = %q, want %q", got, ErrCodeAuthFailure)
 	}
 }
 
@@ -46,9 +51,10 @@ func TestClassifyStatusErrorByType(t *testing.T) {
 		status int
 		want   string
 	}{
-		{404, ErrCodeNotAssigned},
-		{401, ErrCodeAuthFailure},
-		{403, ErrCodeAuthFailure},
+		{404, ErrCodeRendezvousNotFound},
+		{401, ErrCodeRendezvousAuthRejected},
+		{403, ErrCodeRendezvousAuthRejected},
+		{503, ErrCodeRendezvousRateLimited},
 		{500, ErrCodeHTTPStatus},
 		{502, ErrCodeHTTPStatus},
 	}
@@ -62,8 +68,18 @@ func TestClassifyStatusErrorByType(t *testing.T) {
 
 // TestClassifyFlattenedControlWording 兜底路径：错误被扁平化成纯字符串后仍能归对。
 func TestClassifyFlattenedControlWording(t *testing.T) {
-	err := E.New("connect: control 404/realm_not_found: realm not registered")
-	if got := classifyError(err); got != ErrCodeNotAssigned {
-		t.Errorf("扁平化后的会合面 404 归类 = %q, want %q", got, ErrCodeNotAssigned)
+	cases := []struct {
+		msg  string
+		want string
+	}{
+		{"connect: control 404/realm_not_found: realm not registered", ErrCodeRendezvousNotFound},
+		{"connect: control 401/invalid_token: bad token", ErrCodeRendezvousAuthRejected},
+		{"connect: control 403/account_inactive: account inactive", ErrCodeRendezvousAuthRejected},
+		{"connect: control 503/rate_limited", ErrCodeRendezvousRateLimited},
+	}
+	for _, tc := range cases {
+		if got := classifyError(E.New(tc.msg)); got != tc.want {
+			t.Errorf("扁平化 %q 归类 = %q, want %q", tc.msg, got, tc.want)
+		}
 	}
 }

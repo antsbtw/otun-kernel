@@ -14,12 +14,15 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
+	"github.com/sagernet/sing/common/logger"
 )
 
 type ControlClient struct {
 	serverURL  string
 	token      string
 	httpClient *http.Client
+	// logger 只用于 K2 固定日志行（见 connect_guard.go）；nil = 不打。
+	logger logger.Logger
 }
 
 func NewControlClient(serverURL string, token string, httpClient *http.Client) (*ControlClient, error) {
@@ -176,7 +179,15 @@ func (c *ControlClient) Heartbeat(ctx context.Context, realmID string, sessionTo
 	return result.TTL, nil
 }
 
+// Connect 发 /connect。401/403 上报 + 按 token 冷却、503 退避都在 guardedConnect 里，
+// 见 connect_guard.go；出站 tag 从 ctx 取（ContextWithOutboundTag）。
 func (c *ControlClient) Connect(ctx context.Context, realmID string, addresses []netip.AddrPort, metadata PunchMetadata) (*ConnectResponse, error) {
+	return c.guardedConnect(ctx, realmID, func() (*ConnectResponse, error) {
+		return c.connect(ctx, realmID, addresses, metadata)
+	})
+}
+
+func (c *ControlClient) connect(ctx context.Context, realmID string, addresses []netip.AddrPort, metadata PunchMetadata) (*ConnectResponse, error) {
 	var raw punchMetadataWire
 	err := c.doJSON(ctx, http.MethodPost, c.realmURL(realmID, "/connect"), c.token, punchMetadataWire{
 		Addresses: addresses,
