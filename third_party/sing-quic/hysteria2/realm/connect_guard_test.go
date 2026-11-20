@@ -551,3 +551,69 @@ func TestGuardSweep(t *testing.T) {
 		t.Fatalf("清扫后 tokens = %d, want 1", n)
 	}
 }
+
+// 答复 Q1：reset 清掉 token 冷却、503 退避、node_auth 去重；清掉后再被拒要重新上报。
+func TestResetConnectGuard(t *testing.T) {
+	capture := &eventCapture{}
+	setup(t, capture)
+	f := newFakeRendezvous(t, 403, `{"error":"account_inactive"}`)
+	log := &captureLogger{}
+	_ = doConnect(newTestClient(t, f, testToken, log), "a")
+	_ = doConnect(newTestClient(t, f, testToken, log), "a")
+	if f.connects.Load() != 1 || capture.count() != 1 {
+		t.Fatalf("前置：connects=%d 回调=%d", f.connects.Load(), capture.count())
+	}
+	ResetConnectGuard()
+	_ = doConnect(newTestClient(t, f, testToken, log), "a")
+	if f.connects.Load() != 2 {
+		t.Fatalf("reset 后应立即重发：connects=%d", f.connects.Load())
+	}
+	if capture.count() != 2 || len(log.all()) != 2 {
+		t.Fatalf("reset 后再被拒应重新上报：回调=%d 日志=%d", capture.count(), len(log.all()))
+	}
+
+	f503 := newFakeRendezvous(t, 503, `{}`)
+	c := newTestClient(t, f503, testToken+"-503", nil)
+	_ = doConnect(c, "a")
+	_ = doConnect(c, "a")
+	ResetConnectGuard()
+	_ = doConnect(c, "a")
+	if n := f503.connects.Load(); n != 2 {
+		t.Fatalf("reset 应清 503 退避：connects=%d", n)
+	}
+
+	before := capture.count()
+	ReportNodeAuthRejected(testToken, "r", "primary", 404, "x")
+	ReportNodeAuthRejected(testToken, "r", "primary", 404, "x")
+	ResetConnectGuard()
+	ReportNodeAuthRejected(testToken, "r", "primary", 404, "x")
+	if got := capture.count() - before; got != 2 {
+		t.Fatalf("reset 应清 node_auth 去重：新增回调=%d, want 2", got)
+	}
+}
+
+// reset 发生在探路请求途中：不 panic、不重复关通道、等待者不被永久挂住（配合 -race）。
+func TestResetDuringInFlightProbe(t *testing.T) {
+	setup(t, nil)
+	f := newFakeRendezvous(t, 401, `{"error":"invalid_token"}`)
+	f.delay = 100 * time.Millisecond
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			metadata, _ := GeneratePunchMetadata()
+			_, err := newTestClient(t, f, testToken, nil).Connect(ctx, "r", []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:1")}, metadata)
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Error("等待者被挂住直到超时")
+			}
+		}()
+		if i == 4 {
+			time.Sleep(20 * time.Millisecond)
+			ResetConnectGuard()
+		}
+	}
+	wg.Wait()
+}

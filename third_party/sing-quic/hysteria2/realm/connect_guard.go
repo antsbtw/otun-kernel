@@ -193,7 +193,9 @@ func (c *ControlClient) ConnectCooldown(realmID string) error {
 func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do func() (*ConnectResponse, error)) (*ConnectResponse, error) {
 	key := tokenKey(c.token)
 	rlKey := rateLimitKey(c.serverURL, realmID)
-	var isProbe bool
+	// myProbe 是本次调用建的探路通道（非 nil = 本次是探路者）。完成时只关它自己，
+	// 不按 gate.probe 去关：ResetConnectGuard 可能在途中换掉了 gate。
+	var myProbe chan struct{}
 	for {
 		now := nowFunc()
 		guard.Lock()
@@ -225,8 +227,8 @@ func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do f
 					return nil, ctx.Err()
 				}
 			}
-			gate.probe = make(chan struct{})
-			isProbe = true
+			myProbe = make(chan struct{})
+			gate.probe = myProbe
 		}
 		guard.Unlock()
 		break
@@ -277,9 +279,11 @@ func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do f
 		// 网络错误、其他状态码：token 没被判定为无效，放行后续并发请求。
 		gate.admitted = true
 	}
-	if isProbe && gate.probe != nil {
-		close(gate.probe)
-		gate.probe = nil
+	if myProbe != nil {
+		if gate.probe == myProbe {
+			gate.probe = nil
+		}
+		close(myProbe)
 	}
 	guard.Unlock()
 
@@ -369,6 +373,18 @@ func ReportNodeAuthRejected(token, realmID, outboundTag string, status int, mess
 		Message:     message,
 		TokenFP:     TokenFingerprint(token),
 	})
+}
+
+// ResetConnectGuard 清掉全部 token 冷却、503 退避和 node_auth 上报去重（答复 Q1）。
+// 用户手动发起连接时由壳侧调用：定稿 4.3「手动点连接立即再走一遍」不能被 5 分钟冷却挡住。
+// 清掉后同一张 token 再被拒会重新上报。并发安全，任何时刻调用都可以；
+// 在途的探路请求照常完成，它的等待者会重新走一遍判断。
+func ResetConnectGuard() {
+	guard.Lock()
+	defer guard.Unlock()
+	guard.tokens = make(map[[sha256.Size]byte]*tokenGate)
+	guard.rateLimit = make(map[string]*rateLimitGate)
+	guard.nodeAuth = make(map[nodeAuthKey]time.Time)
 }
 
 // SetLogger 设置 K2 日志行的输出口；nil = 不打日志（回调照常）。

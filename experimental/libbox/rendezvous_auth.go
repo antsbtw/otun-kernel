@@ -45,3 +45,12 @@ func SetRendezvousAuthSink(sink RendezvousAuthSink) {
 		sink.OnAuthRejected(string(encoded))
 	})
 }
+
+// ResetRendezvousCooldown 清掉全部会合面 token 冷却、503 退避和上报去重（答复 Q1）。
+//
+// 用户**手动**发起连接时调用（iOS：扩展 startTunnel 且来源是 App；按需拉起不要调，
+// 否则失去防风暴效果）。清掉后同一张 token 再被拒会重新上报。
+// 并发安全，box service 启动前后调用都可以。
+func ResetRendezvousCooldown() {
+	squic.ResetConnectGuard()
+}
