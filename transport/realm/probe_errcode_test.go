@@ -90,3 +90,20 @@ func TestClassifyPunchUnconfirmed(t *testing.T) {
 		t.Errorf("punch unconfirmed 归类 = %q, want %q", got, ErrCodeUnconfirmed)
 	}
 }
+
+// TestClassifyLocalBlockNotAuth:本机防火墙拦出站不能归成鉴权失败(issue #12,12-06 Windows 实测)。
+func TestClassifyLocalBlockNotAuth(t *testing.T) {
+	for _, msg := range []string{
+		"connect rendezvous: dial tcp 192.0.2.1:9443: connectex: An attempt was made to access a socket in a way forbidden by its access permissions.",
+		"dial tcp 192.0.2.1:9443: connect: permission denied",
+		"dial udp 192.0.2.1:3478: sendto: operation not permitted",
+	} {
+		if got := classifyError(E.New(msg)); got != ErrCodeConnectionRefused {
+			t.Errorf("classifyError(%q) = %q, want %q", msg, got, ErrCodeConnectionRefused)
+		}
+	}
+	// 真正的鉴权措辞不受影响。
+	if got := classifyError(E.New("rendezvous: forbidden")); got != ErrCodeAuthFailure {
+		t.Errorf("plain forbidden = %q, want %q", got, ErrCodeAuthFailure)
+	}
+}

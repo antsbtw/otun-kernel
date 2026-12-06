@@ -104,6 +104,14 @@ func classifyError(err error) string {
 		return ErrCodeDNSFailure
 	case strings.Contains(msg, "connection refused"):
 		return ErrCodeConnectionRefused
+	// 本机防火墙、安全软件拦截出站:Windows 原文 "An attempt was made to access a socket in a way
+	// forbidden by its access permissions"(WSAEACCES),含 forbidden,原先被下面的通用 auth 匹配
+	// 归成 auth_failure,会合面阶段拼成 rendezvous_auth_failure,后端读成账号问题(issue #12,12-06)。
+	// macOS/Linux 的 EACCES/EPERM 同理。与「对端拒绝」一样是连不上,归 connection_refused,不新增取值。
+	case strings.Contains(msg, "forbidden by its access permissions"),
+		strings.Contains(msg, "permission denied"),
+		strings.Contains(msg, "operation not permitted"):
+		return ErrCodeConnectionRefused
 	case strings.Contains(msg, "network is unreachable"), strings.Contains(msg, "no route to host"):
 		return ErrCodeNetworkUnreach
 	case strings.Contains(msg, "x509"), strings.Contains(msg, "tls"), strings.Contains(msg, "certificate"):
