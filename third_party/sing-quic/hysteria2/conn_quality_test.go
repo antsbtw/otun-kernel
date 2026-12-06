@@ -3,8 +3,10 @@ package hysteria2
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -161,6 +163,10 @@ func TestClassifyCloseReason(t *testing.T) {
 		"closed":            os.ErrClosed,
 		"closed ":           context.Canceled,
 		"conn_closed":       errors.New("something else"),
+		// 关 Wi-Fi:套接字写失败的错误早于 InterfaceUpdated 到达。
+		"network_change  ":   &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendmsg", syscall.ENETUNREACH)},
+		"network_change   ":  &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", syscall.EADDRNOTAVAIL)},
+		"network_change    ": errors.New("write udp 10.0.0.2:5000->1.2.3.4:443: sendmsg: network is unreachable"),
 	}
 	for want, err := range cases {
 		want = strings.TrimSpace(want)

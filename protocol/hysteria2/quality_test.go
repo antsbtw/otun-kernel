@@ -29,6 +29,11 @@ func TestClassifyFlow(t *testing.T) {
 	baidu := M.ParseSocksaddrHostPort("www.baidu.com", 443)
 	other := M.ParseSocksaddrHostPort("example.org", 443)
 
+	gstaticIP := M.ParseSocksaddrHostPort("142.250.1.1", 443)
+	owner := func(pkg string) *adapter.ConnectionOwner {
+		return &adapter.ConnectionOwner{UserId: -1, AndroidPackageNames: []string{pkg}}
+	}
+
 	cases := []struct {
 		name string
 		ctx  context.Context
@@ -36,12 +41,16 @@ func TestClassifyFlow(t *testing.T) {
 		want hysteria2.FlowClass
 	}{
 		{"no metadata = kernel internal", context.Background(), other, hysteria2.FlowExcluded},
-		{"no inbound = kernel internal", ctxWith(&adapter.InboundContext{}), other, hysteria2.FlowExcluded},
-		{"excluded package", ctxWith(&adapter.InboundContext{Inbound: "tun-in", ProcessInfo: &adapter.ConnectionOwner{UserId: -1, AndroidPackageNames: []string{"com.situstechnologies.OXray"}}}), baidu, hysteria2.FlowExcluded},
-		{"other app is exact user even to probe host", ctxWith(&adapter.InboundContext{Inbound: "tun-in", ProcessInfo: &adapter.ConnectionOwner{UserId: -1, AndroidPackageNames: []string{"com.tencent.mm"}}}), baidu, hysteria2.FlowUser},
-		{"no owner, probe host by fqdn", ctxWith(&adapter.InboundContext{Inbound: "tun-in"}), baidu, hysteria2.FlowProbeCandidate},
-		{"no owner, probe host by sniffed domain", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Domain: "www.gstatic.com"}), M.ParseSocksaddrHostPort("142.250.1.1", 443), hysteria2.FlowProbeCandidate},
-		{"no owner, other host", ctxWith(&adapter.InboundContext{Inbound: "tun-in"}), other, hysteria2.FlowUserApprox},
+		{"no inbound = kernel internal", ctxWith(&adapter.InboundContext{Destination: other}), other, hysteria2.FlowExcluded},
+		{"excluded package", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Destination: baidu, ProcessInfo: owner("com.situstechnologies.OXray")}), baidu, hysteria2.FlowExcluded},
+		{"other app is exact user even to probe host", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Destination: baidu, ProcessInfo: owner("com.tencent.mm")}), baidu, hysteria2.FlowUser},
+		{"no owner, probe host by fqdn", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Destination: baidu}), baidu, hysteria2.FlowProbeCandidate},
+		{"no owner, probe host by sniffed domain", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Destination: gstaticIP, Domain: "www.gstatic.com"}), gstaticIP, hysteria2.FlowProbeCandidate},
+		{"no owner, other host", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Destination: other}), other, hysteria2.FlowUserApprox},
+		// DNS 代查(dns/router.go 派生的 ctx:Destination 清空、Domain 为被查域名):不论归属都不算用户流。
+		{"dns exchange for probe host, no owner", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Domain: "www.gstatic.com", QueryType: 1}), M.ParseSocksaddrHostPort("8.8.8.8", 443), hysteria2.FlowExcluded},
+		{"dns exchange for other app", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Domain: "example.org", QueryType: 28, ProcessInfo: owner("com.tencent.mm")}), M.ParseSocksaddrHostPort("8.8.8.8", 443), hysteria2.FlowExcluded},
+		{"dns lookup (no query type)", ctxWith(&adapter.InboundContext{Inbound: "tun-in", Domain: "example.org"}), M.ParseSocksaddrHostPort("8.8.8.8", 443), hysteria2.FlowExcluded},
 	}
 	for _, tc := range cases {
 		if got := classifyFlow(tc.ctx, tc.dest); got != tc.want {

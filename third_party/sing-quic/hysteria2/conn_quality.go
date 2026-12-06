@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -365,6 +366,11 @@ func classifyCloseReason(err error) string {
 	if errors.Is(err, os.ErrClosed) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
 		return "closed"
 	}
+	// 网卡没了(关 Wi-Fi、切网):套接字写失败,quic-go 用这个错误关连接,
+	// 往往早于内核收到网络变化通知(InterfaceUpdated → ResetConnection)。
+	if isNetworkGoneError(err) {
+		return "network_change"
+	}
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "connection stalled"):
@@ -377,6 +383,18 @@ func classifyCloseReason(err error) string {
 		return "network_change"
 	}
 	return "conn_closed"
+}
+
+func isNetworkGoneError(err error) bool {
+	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EADDRNOTAVAIL) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "network is unreachable") ||
+		strings.Contains(msg, "network is down") ||
+		strings.Contains(msg, "can't assign requested address") ||
+		strings.Contains(msg, "cannot assign requested address")
 }
 
 func pathName(family string) string {

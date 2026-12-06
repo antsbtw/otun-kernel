@@ -24,6 +24,13 @@ func classifyFlow(ctx context.Context, destination M.Socksaddr) hysteria2.FlowCl
 	if metadata == nil || metadata.Inbound == "" {
 		return hysteria2.FlowExcluded
 	}
+	// DNS 代查:DNS 路由把触发查询的那条流的元数据复制进 ctx,清空 Destination、
+	// 把 Domain 换成被查的域名(dns/router.go Exchange / Lookup)。DoH 等经出站的拨号
+	// 因此带着入站信息,却不是用户流:App 查探测域名会被当成"疑似探测"标近似,
+	// 别的 App 的 DNS 会被当成用户流。真正的用户流随后会自己经过这里。
+	if isDNSQueryContext(metadata) {
+		return hysteria2.FlowExcluded
+	}
 	if owner := metadata.ProcessInfo; owner != nil {
 		if isSelfOwner(owner) || realmtrace.IsQualityExcludedOwner(owner.AndroidPackageNames, owner.ProcessPath) {
 			return hysteria2.FlowExcluded
@@ -38,6 +45,11 @@ func classifyFlow(ctx context.Context, destination M.Socksaddr) hysteria2.FlowCl
 		return hysteria2.FlowProbeCandidate
 	}
 	return hysteria2.FlowUserApprox
+}
+
+// isDNSQueryContext 报告元数据是不是 DNS 路由为一次查询派生的(见 classifyFlow)。
+func isDNSQueryContext(metadata *adapter.InboundContext) bool {
+	return metadata.QueryType != 0 || !metadata.Destination.IsValid()
 }
 
 // isSelfOwner:安卓上内核跑在 App 自己的 VPN 服务进程里,和 App 同一个 uid。
