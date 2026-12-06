@@ -86,7 +86,7 @@ func TestClassifyFlattenedControlWording(t *testing.T) {
 
 func TestClassifyPunchUnconfirmed(t *testing.T) {
 	err := E.Cause(E.New("punch unconfirmed: received peer hello but no ack within 1.5s"), "punch v4")
-	if got := classifyError(err); got != ErrCodePunchUnconfirmed {
-		t.Errorf("punch unconfirmed 归类 = %q, want %q", got, ErrCodePunchUnconfirmed)
+	if got := classifyError(err); got != ErrCodeUnconfirmed {
+		t.Errorf("punch unconfirmed 归类 = %q, want %q", got, ErrCodeUnconfirmed)
 	}
 }

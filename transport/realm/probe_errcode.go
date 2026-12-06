@@ -20,9 +20,11 @@ const (
 	ErrCodeCanceled       = "canceled"
 	ErrCodeNoCandidates   = "no_candidates"
 	ErrCodeNoSTUNResponse = "no_stun_response"
-	// ErrCodePunchUnconfirmed:收到了节点的打洞包、也回了应答,但 1.5 秒内没收到节点的应答
+	// ErrCodeUnconfirmed:收到了节点的打洞包、也回了应答,但 1.5 秒内没收到节点的应答
 	// (节点到我通、我到节点不通)。节点侧对应 "punch respond timeout"。原先落到 unknown(issue #12 Q2)。
-	ErrCodePunchUnconfirmed  = "punch_unconfirmed"
+	// 只出现在 fail_stage=punch;码里不带 punch 前缀,App 拼会话失败码时加阶段前缀成 punch_unconfirmed
+	// (总指挥 12-06 定,原名 punch_unconfirmed 会被拼成 punch_punch_unconfirmed)。
+	ErrCodeUnconfirmed       = "unconfirmed"
 	ErrCodeDNSFailure        = "dns_failure"
 	ErrCodeConnectionRefused = "connection_refused"
 	ErrCodeNetworkUnreach    = "network_unreachable"
@@ -91,7 +93,7 @@ func classifyError(err error) string {
 	case strings.Contains(msg, "no compatible peer addresses"):
 		return ErrCodeNoCandidates
 	case strings.Contains(msg, "punch unconfirmed"):
-		return ErrCodePunchUnconfirmed
+		return ErrCodeUnconfirmed
 	case strings.Contains(msg, "no stun responses"):
 		return ErrCodeNoSTUNResponse
 	// STUN 服务器域名一个都没解析出来:原文 "no STUN servers resolved",不含 "dns" 字样,
