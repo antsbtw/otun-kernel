@@ -18,8 +18,8 @@ import (
 	"net"
 	"sync/atomic"
 
-	"github.com/sagernet/sing-box/transport/realm"
 	"github.com/antsbtw/otun-s/underlay"
+	"github.com/sagernet/sing-box/transport/realm"
 
 	"github.com/sagernet/sing-quic/tuic"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -161,6 +161,16 @@ func (c *Client) DialConn(ctx context.Context, destination M.Socksaddr) (net.Con
 // ListenPacket opens a UDP-associated session through the TUIC tunnel.
 func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	return c.inner.ListenPacket(ctx)
+}
+
+// Reset 断开当前 TUIC 连接和打洞得到的 socket,客户端仍可继续使用:下次拨号重新打洞。
+// reason 作为连接结束的原因(App 复位时含 "app reset")。
+func (c *Client) Reset(reason error) error {
+	err := c.inner.CloseWithError(reason)
+	if p := c.lazy.Punched(); p != nil {
+		err = E.Errors(err, p.Close())
+	}
+	return err
 }
 
 // Close tears down the TUIC client and the underlying punched hole (if a punch

@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -135,6 +136,11 @@ func (c *clientQUICConnection) closeReason() string {
 		return "idle_timeout"
 	case errors.Is(err, os.ErrClosed), errors.Is(err, net.ErrClosed), errors.Is(err, context.Canceled):
 		return "closed"
+	case strings.Contains(err.Error(), AppResetMessage):
+		return "app_reset"
 	}
 	return "conn_closed"
 }
+
+// AppResetMessage 是 App 主动复位住宅面连接时的错误原文,结束原因记 app_reset(issue #12)。
+const AppResetMessage = "app reset"

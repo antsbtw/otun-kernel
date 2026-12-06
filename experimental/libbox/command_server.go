@@ -247,6 +247,17 @@ func (s *CommandServer) ResetNetwork() {
 	instance.Box().Network().ResetNetwork()
 }
 
+// ResetRealmConnections 只复位住宅面出站:App 判定掉线后用它代替重启服务或 ResetNetwork,
+// 连败改走中继的计数、会合面鉴权冷却保留,其他连接和 DNS 缓存不动(issue #12)。
+// outboundTag 为空时复位全部住宅面出站。返回复位了几个出站。
+func (s *CommandServer) ResetRealmConnections(outboundTag string) int32 {
+	instance := s.StartedService.Instance()
+	if instance == nil || instance.Box() == nil {
+		return 0
+	}
+	return int32(adapter.ResetRealmOutbounds(instance.Box().Outbound(), outboundTag))
+}
+
 func (s *CommandServer) UpdateWIFIState() {
 	instance := s.StartedService.Instance()
 	if instance == nil || instance.Box() == nil {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/realmtest"
 	"github.com/sagernet/sing-box/protocol/tuic"
@@ -111,6 +112,37 @@ func TestTUICRealmQualityEvents(t *testing.T) {
 	got := make([]byte, 4)
 	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "PING" {
 		t.Fatalf("round-trip got %q err %v", got, err)
+	}
+	conn.Close()
+
+	// App 复位(issue #12):本条连接以 app_reset 结束,之后仍能重新打洞、照常收发。
+	resetter, ok := ob.(adapter.RealmResetter)
+	if !ok || !resetter.ResetRealm() {
+		t.Fatal("tuic realm outbound must implement RealmResetter")
+	}
+	access.Lock()
+	var resetReason any
+	for _, e := range events {
+		if strings.Contains(e, `"kind":"conn_quality"`) {
+			var ev map[string]any
+			_ = json.Unmarshal([]byte(e), &ev)
+			resetReason = ev["close_reason"]
+		}
+	}
+	access.Unlock()
+	if resetReason != "app_reset" {
+		t.Fatalf("after ResetRealm close_reason = %v, want app_reset", resetReason)
+	}
+	conn, err = ob.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(target.String()))
+	if err != nil {
+		t.Fatalf("DialContext after reset: %v", err)
+	}
+	if _, err := conn.Write([]byte("pong")); err != nil {
+		t.Fatalf("write after reset: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "PONG" {
+		t.Fatalf("round-trip after reset got %q err %v", got, err)
 	}
 	conn.Close()
 	// overlay 关闭时会对已被 QUIC 关掉的打洞 socket 再关一次,返回 use of closed —— 既有行为,与本测无关。

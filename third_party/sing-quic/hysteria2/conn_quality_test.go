@@ -160,6 +160,7 @@ func TestClassifyCloseReason(t *testing.T) {
 		"direct_unverified": E.New("realm: direct connection unverified"),
 		"switched":          E.New("realm: switched to direct"),
 		"network_change":    E.New("network changed"),
+		"app_reset":         E.New(AppResetMessage),
 		"closed":            os.ErrClosed,
 		"closed ":           context.Canceled,
 		"conn_closed":       errors.New("something else"),

@@ -385,6 +385,8 @@ func classifyCloseReason(err error) string {
 	}
 	msg := err.Error()
 	switch {
+	case strings.Contains(msg, AppResetMessage):
+		return "app_reset"
 	case strings.Contains(msg, "connection stalled"):
 		return "stall"
 	case strings.Contains(msg, "direct connection unverified"):
@@ -396,6 +398,10 @@ func classifyCloseReason(err error) string {
 	}
 	return "conn_closed"
 }
+
+// AppResetMessage 是 App 主动复位住宅面连接时的错误原文(Clash API POST /otun/realm/reset、
+// libbox CommandServer.ResetRealmConnections),结束原因记 app_reset(issue #12 A2)。
+const AppResetMessage = "app reset"
 
 func isNetworkGoneError(err error) bool {
 	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ENETDOWN) ||

@@ -478,6 +478,11 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 		// 节点那边却仍在按打洞等待(11-17 节点日志打洞全超时、recv_count: 0)。
 		return nil, nil, err
 	}
+	if err != nil && ctx.Err() != nil {
+		// 建连被取消(App 复位、换网、出站关闭)打断的握手不是直连失败,不计连败。
+		// 否则 App 频繁复位会把中继偏好攒错(issue #12 A1)。
+		return nil, nil, err
+	}
 	if err != nil {
 		failures := c.relayFallback.handshakeFailed(time.Now())
 		c.realmWarn("realm: handshake failed after punch (", failures, " consecutive, family ", winner.family, ", source port ", sourcePort, "): ", err)

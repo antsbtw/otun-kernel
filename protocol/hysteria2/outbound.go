@@ -43,6 +43,7 @@ type Outbound struct {
 	outbound.Adapter
 	logger logger.ContextLogger
 	client *hysteria2.Client
+	realm  bool
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
@@ -167,6 +168,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
 		logger:  logger,
 		client:  client,
+		realm:   realmOptions != nil,
 	}, nil
 }
 
@@ -212,6 +214,15 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 func (h *Outbound) InterfaceUpdated() {
 	h.client.ResetConnection(E.New("network changed"))
+}
+
+// ResetRealm 见 adapter.RealmResetter。结束原因记 app_reset;连败计数、会合面冷却保留。
+func (h *Outbound) ResetRealm() bool {
+	if !h.realm {
+		return false
+	}
+	h.client.ResetConnection(E.New(hysteria2.AppResetMessage))
+	return true
 }
 
 func (h *Outbound) Close() error {

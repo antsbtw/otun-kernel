@@ -195,6 +195,15 @@ func (h *Outbound) InterfaceUpdated() {
 	_ = h.client.CloseWithError(E.New("network changed"))
 }
 
+// ResetRealm 见 adapter.RealmResetter。
+func (h *Outbound) ResetRealm() bool {
+	if h.realmClient == nil {
+		return false
+	}
+	_ = h.realmClient.Reset(E.New(tuic.AppResetMessage))
+	return true
+}
+
 func (h *Outbound) Close() error {
 	if h.realmClient != nil {
 		return h.realmClient.Close()
