@@ -45,7 +45,7 @@ func ProbeTraceEnabled() bool {
 //
 // 两者都没有时仍返回 nil，生产默认路径逐字节不变。
 func Session(realmID string, protocol string) *Trace {
-	if !ProbeTraceEnabled() && !TraceSinkEnabled() {
+	if !ProbeTraceEnabled() && !TraceSinkEnabled() && !SummaryLogEnabled() {
 		return nil
 	}
 	return NewTrace(realmID, protocol)
@@ -81,7 +81,11 @@ func Emit(log logger.Logger, trace *Trace) {
 		return
 	}
 	dispatch(trace)
-	if log == nil {
+	emitSummaryLine(log, trace)
+	// 🔴 完整轨迹行含 IP,只在探针打开 OTUN_PROBE_TRACE=1 时打(2026-12-06 起)。
+	// 此前只要 App 注册了摘要 sink,这行也会进 App 的内核日志,可能随诊断包上传;
+	// 用户 12-06 决定诊断里的 IP 全部遮掉。探针注入 Trace 的路径读结构化结果,不读这行。
+	if log == nil || !ProbeTraceEnabled() {
 		return
 	}
 	encoded, err := json.Marshal(trace)

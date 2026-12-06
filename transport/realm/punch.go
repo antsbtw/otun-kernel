@@ -134,6 +134,10 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 	if realmID == "" {
 		return nil, E.New("realm: realm ID is required")
 	}
+	// 摘要的 outbound 字段(服务质量对齐 v0.3):五协议的出站都把 tag 挂在 ctx 上。
+	if tag := squic.OutboundTagFromContext(ctx); tag != "" {
+		trace.SetOutbound(tag)
+	}
 	// ★ModeRelayOnly 走精简路径：中继回退的立意就是「STUN/打洞不可用时的兜底」，
 	// 且服务端下发的中继地址来自节点注册（与客户端反射地址无关，已核 otun-s
 	// engine.Connect），所以 relay-only **不需要 STUN、不开打洞 socket**。只跑

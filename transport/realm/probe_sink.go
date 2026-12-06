@@ -44,9 +44,8 @@ type Summary struct {
 	// 同名必串台。Go 字段名保留 Protocol 不动 —— 它与 Trace.Protocol 同源，
 	// 改名会波及探针侧一片无关代码，而契约约束的是线上字段名。
 	//
-	// ⚠️ hysteria2 本期产不出：它的打洞编排在 vendored sing-quic 内部，
-	// 不走 overlay 的 SessionOr 路径，Trace 恒 nil（见 probeentry/hysteria2.go）。
-	// 这是数据源缺口，非出口缺口。本期实际可产出五值。
+	// hysteria2 自 2026-10-15 起也产出(sing-quic DialObserver → protocol/hysteria2/
+	// probe_dial_observer.go),六值都有。此处原注释"hysteria2 本期产不出"已过时。
 	Protocol string `json:"inner_protocol,omitempty"`
 
 	// FailStage 是契约 P0 唯一必需字段：连接卡在哪一阶段。空 = 未失败。
@@ -121,7 +120,35 @@ type Summary struct {
 	// EgressCountry 恒为空：内核不可知出口国，App 另有来源（契约 §2）。
 	// 保留字段是为了让 JSON 形状与契约一致，App 侧不必为「内核少一个字段」做特判。
 	EgressCountry string `json:"egress_country,omitempty"`
+
+	// ── 以下为服务质量对齐 v0.3 新增(2026-12-06,otun-service-quality 共用约定 §2、§7)──
+
+	// 分阶段耗时(N3),均不含 IP。未到达的阶段不出字段。first_byte_ms 刻意不给:
+	// 内核证明不了"可用",N1 由 App 的首次往返探测负责。
+	STUNMs       *int64 `json:"stun_ms,omitempty"`
+	RendezvousMs *int64 `json:"rendezvous_ms,omitempty"`
+	PunchMs      *int64 `json:"punch_ms,omitempty"`
+	HandshakeMs  *int64 `json:"handshake_ms,omitempty"`
+
+	// Path 是隧道建成后走的路:punch(打洞直连)或 relay(中继)。没建成不出字段。
+	// 由内核给,免得各端各自从 relay_used 推。PathFamily:v4 / v6 / relay。
+	Path       string `json:"path,omitempty"`
+	PathFamily string `json:"path_family,omitempty"`
+
+	// AttemptKind:initial / redial / relay_fallback / direct_retry(目前只有 hy2 给得出)。
+	AttemptKind string `json:"attempt_kind,omitempty"`
+
+	// Outbound 是发起建连的出站 tag。主备出口、周期测速各自也会建连、各出一条摘要,
+	// App 只收当前在用出口的(共用约定 v0.3 C1)。
+	Outbound string `json:"outbound,omitempty"`
 }
+
+// Summary.Path 的取值。PathDirect 给标准面(不走 realm)的质量事件用。
+const (
+	PathPunch  = "punch"
+	PathRelay  = "relay"
+	PathDirect = "direct"
+)
 
 // OutcomeSuccess / OutcomeFailed 是 Summary.Outcome 的两个取值。
 const (
@@ -141,7 +168,15 @@ func (t *Trace) summarize() Summary {
 		RelayUsed:         t.RelayUsed,
 		Nonce:             t.Nonce,
 		TotalMs:           t.Stages.TotalMs,
+		STUNMs:            t.Stages.STUNMs,
+		RendezvousMs:      t.Stages.RendezvousMs,
+		PunchMs:           t.Stages.PunchMs,
+		HandshakeMs:       t.Stages.HandshakeMs,
+		AttemptKind:       t.AttemptKind,
+		Outbound:          t.Outbound,
 	}
+
+	summary.Path, summary.PathFamily = t.pathLocked()
 
 	// NATTypeUnknown 不外送：契约定「空 = 未判定」，见字段注释。
 	if t.Punch.NATTypeGuess != NATTypeUnknown {

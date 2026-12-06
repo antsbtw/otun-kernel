@@ -31,6 +31,10 @@ type ClientOptions struct {
 	UDPStream         bool
 	ZeroRTTHandshake  bool
 	Heartbeat         time.Duration
+	// ConnQuality 非 nil → 每条当过当前连接的 QUIC 连接结束时回调一份延迟报告(conn_quality.go)。
+	ConnQuality func(ConnRTTReport)
+	// QualityEnabled 非 nil 时,连接成为当前连接时问一次是否统计。
+	QualityEnabled func() bool
 }
 
 type Client struct {
@@ -49,6 +53,9 @@ type Client struct {
 	connAccess sync.Mutex
 	conn       *clientQUICConnection
 	pending    *clientOffer
+
+	onConnQuality func(ConnRTTReport)
+	qualityGate   func() bool
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -80,6 +87,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 		udpStream:         options.UDPStream,
 		zeroRTTHandshake:  options.ZeroRTTHandshake,
 		heartbeat:         options.Heartbeat,
+		onConnQuality:     options.ConnQuality,
+		qualityGate:       options.QualityEnabled,
 	}, nil
 }
 
@@ -145,6 +154,7 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 		pending.err = err
 		if err == nil {
 			c.conn = conn
+			c.attachRTT(conn)
 		}
 	}
 	if c.pending == pending {
@@ -281,6 +291,8 @@ func (c *Client) CloseWithError(err error) error {
 	}
 	if conn != nil {
 		conn.closeWithError(err)
+		// 等这条连接的延迟报告发出:进程模式下出站关闭后进程随即退出,不等就丢。
+		awaitRTTReport(conn)
 	}
 	return nil
 }
@@ -303,6 +315,8 @@ type clientQUICConnection struct {
 	udpAccess    sync.RWMutex
 	udpConnMap   map[uint16]*udpPacketConn
 	udpSessionID uint16
+	// 延迟报告发出后关闭(未统计时为 nil),见 conn_quality.go。
+	rttDone chan struct{}
 }
 
 func (c *clientQUICConnection) active() bool {

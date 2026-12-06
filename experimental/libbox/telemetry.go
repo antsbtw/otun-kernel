@@ -26,10 +26,17 @@ import (
 // TelemetrySink 是壳侧实现的埋点接收口。
 //
 // OnRealmAttempt 在**每次 realm 连接尝试收尾时**被调用一次（成功或失败都调），
-// summaryJSON 是一个 realm.Summary 的 JSON 对象，字段见契约 §2.3：
+// summaryJSON 是一个 realm.Summary 的 JSON 对象，字段以 transport/realm/probe_sink.go 为准：
 //
-//	{"realm_id","protocol","fail_stage","error_code",
-//	 "tunnel_established","relay_used","nat_type_guess","total_ms"}
+//	{"realm_id","inner_protocol","fail_stage","error_code","outcome",
+//	 "tunnel_established","relay_used","nat_type","punch_nonce",
+//	 "kernel_tunnel_ready_ms","total_ms",
+//	 "stun_ms","rendezvous_ms","punch_ms","handshake_ms",   // 2026-12-06 起
+//	 "path","path_family","attempt_kind","outbound"}         // 2026-12-06 起
+//
+// 一次会话里每次建连各一条:首次、重拨、中继回退、走中继时的后台直连重试。主备出口、
+// 周期测速的建连也会各出一条,App 按 outbound 只收当前在用出口的。
+// 连接质量、路径切换走另一个出口 SetRealmEventSink(realm_events.go)。
 //
 // 🔴 不含任何 IP / 候选地址 —— 摘要的取舍标准是「能回答『卡在哪一步』，
 // 但不描述『你是谁、在哪』」。需要 IP 级细节的是探针，走 ProbeRun，那是受控环境。

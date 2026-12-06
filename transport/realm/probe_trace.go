@@ -124,6 +124,13 @@ type Trace struct {
 	Stages Stages      `json:"stages"`
 	Punch  PunchDetail `json:"punch_detail"`
 
+	// Family 是隧道最终落在哪条路上:"v4" / "v6"(打洞直连)或 "relay"。没建成为空。
+	// AttemptKind 是建连种类(initial / redial / relay_fallback / direct_retry),
+	// 只有 hy2 给得出;Outbound 是发起建连的出站 tag。三者都是服务质量对齐 v0.3 新增。
+	Family      string `json:"family,omitempty"`
+	AttemptKind string `json:"attempt_kind,omitempty"`
+	Outbound    string `json:"outbound,omitempty"`
+
 	start      time.Time
 	stageStart time.Time
 }
@@ -231,6 +238,51 @@ func (t *Trace) PunchDone(result squic.PunchResult, family string, mode string) 
 	t.Punch.FirstRecvType = punchTypeName(result.Type)
 	t.Punch.WinnerFamily = family
 	t.Punch.Mode = mode
+	t.Family = family
+}
+
+// PathInfo 返回隧道建成后的路径(punch / relay)和地址族;没建成返回空串。
+func (t *Trace) PathInfo() (path string, family string) {
+	if t == nil {
+		return "", ""
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	return t.pathLocked()
+}
+
+// pathLocked:打洞成功或中继建立(Family 非空),而且没有卡在握手,就算有路径。
+// 不用 TunnelEstablished 判:TUIC 的握手在 TUIC 引擎里,trace 看不到,它的
+// TunnelEstablished 恒为 false,但打洞 / 中继落定后隧道就是走这条路。
+// 卡在握手(含 hy2 中继上握手失败)时不算,那条路没通。调用方持有 t.access。
+func (t *Trace) pathLocked() (string, string) {
+	if t.Family == "" || t.FailStage == FailStageHandshake {
+		return "", ""
+	}
+	if t.RelayUsed {
+		return PathRelay, t.Family
+	}
+	return PathPunch, t.Family
+}
+
+// SetAttemptKind 记建连种类(见 Trace.AttemptKind)。
+func (t *Trace) SetAttemptKind(kind string) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.AttemptKind = kind
+}
+
+// SetOutbound 记发起建连的出站 tag(见 Trace.Outbound)。
+func (t *Trace) SetOutbound(tag string) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.Outbound = tag
 }
 
 // HandshakeDone 记录 QUIC 握手完成（阶段 [6]）。
@@ -263,6 +315,7 @@ func (t *Trace) RelayEstablished(relayAddr string) {
 	defer t.access.Unlock()
 	t.RelayUsed = true
 	t.RelayAddr = relayAddr
+	t.Family = "relay"
 	t.Stages.TotalMs = msSince(t.start)
 }
 
@@ -319,6 +372,9 @@ func (t *Trace) MarshalJSON() ([]byte, error) {
 		RelayErrorMsg     string      `json:"relay_error_msg,omitempty"`
 		Stages            Stages      `json:"stages"`
 		Punch             PunchDetail `json:"punch_detail"`
+		Family            string      `json:"family,omitempty"`
+		AttemptKind       string      `json:"attempt_kind,omitempty"`
+		Outbound          string      `json:"outbound,omitempty"`
 	}
 	return json.Marshal(alias{
 		RealmID:           t.RealmID,
@@ -333,6 +389,9 @@ func (t *Trace) MarshalJSON() ([]byte, error) {
 		RelayErrorMsg:     t.RelayErrorMsg,
 		Stages:            t.Stages,
 		Punch:             t.Punch,
+		Family:            t.Family,
+		AttemptKind:       t.AttemptKind,
+		Outbound:          t.Outbound,
 	})
 }
 

@@ -11,11 +11,17 @@ type dialObserver struct {
 	inner realm.DialObserver
 }
 
-func (c *Client) newDialObserver() dialObserver {
+// newDialObserver 为一次建连取观测器;kind 是建连种类(realm.Attempt*),
+// 观测器实现了 realm.AttemptKindObserver 时告诉它。
+func (c *Client) newDialObserver(kind string) dialObserver {
 	if c.realmOptions == nil || c.realmOptions.NewDialObserver == nil {
 		return dialObserver{}
 	}
-	return dialObserver{inner: c.realmOptions.NewDialObserver()}
+	inner := c.realmOptions.NewDialObserver()
+	if kindObserver, ok := inner.(realm.AttemptKindObserver); ok && kindObserver != nil {
+		kindObserver.AttemptKind(kind)
+	}
+	return dialObserver{inner: inner}
 }
 
 func (o dialObserver) STUNDiscovered(localAddresses []netip.AddrPort) {

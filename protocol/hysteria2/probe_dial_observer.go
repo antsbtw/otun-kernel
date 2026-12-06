@@ -33,6 +33,11 @@ type probeDialObserver struct {
 	stunServers []string
 }
 
+// AttemptKind:sing-quic 在建连开始时告诉这是哪种建连(initial / redial / relay_fallback / direct_retry)。
+func (o *probeDialObserver) AttemptKind(kind string) {
+	o.trace.SetAttemptKind(kind)
+}
+
 func (o *probeDialObserver) STUNDiscovered(localAddresses []netip.AddrPort) {
 	o.trace.STUNDone(localAddresses, o.stunServers)
 }
@@ -73,10 +78,13 @@ func (o *probeDialObserver) Finish() {
 	realmtrace.Emit(o.logger, o.trace)
 }
 
-var _ squic.DialObserver = (*probeDialObserver)(nil)
+var (
+	_ squic.DialObserver        = (*probeDialObserver)(nil)
+	_ squic.AttemptKindObserver = (*probeDialObserver)(nil)
+)
 
 // attachProbeDialObserver 给 realmOptions 挂上「每次建连新建一个 Trace」的观测器工厂。
-func attachProbeDialObserver(realmOptions *squic.Options, realmID string) {
+func attachProbeDialObserver(realmOptions *squic.Options, realmID string, outboundTag string) {
 	if realmOptions == nil {
 		return
 	}
@@ -87,6 +95,7 @@ func attachProbeDialObserver(realmOptions *squic.Options, realmID string) {
 		if trace == nil {
 			return nil
 		}
+		trace.SetOutbound(outboundTag)
 		return &probeDialObserver{trace: trace, logger: log, stunServers: stunServers}
 	}
 }

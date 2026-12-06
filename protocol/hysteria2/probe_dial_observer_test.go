@@ -33,7 +33,7 @@ func captureSummaries(t *testing.T) func() []realmtrace.Summary {
 
 func newTestOptions() *squic.Options {
 	opts := &squic.Options{STUNServers: []string{"74.125.250.129:19302"}}
-	attachProbeDialObserver(opts, "egress-jp-02-hy2")
+	attachProbeDialObserver(opts, "egress-jp-02-hy2", "hy2-out")
 	return opts
 }
 

@@ -55,6 +55,12 @@ type ClientOptions struct {
 	UDPDisabled        bool
 	BBRProfile         string
 	RealmOptions       *realm.Options
+	// ConnQuality 非 nil → 每条连接结束时回调一份质量报告(见 conn_quality.go)。回调不得阻塞。
+	ConnQuality func(ConnQualityReport)
+	// QualityEnabled 非 nil 时,新连接建立时问一次是否统计;返回 false 不建 tracker。
+	QualityEnabled func() bool
+	// PathSwitch 非 nil → realm 当前连接换了地址族时回调(见 conn_quality.go)。回调不得阻塞。
+	PathSwitch func(PathSwitch)
 }
 
 type Client struct {
@@ -94,6 +100,16 @@ type Client struct {
 
 	// CloseWithError 后置位,空闲超时不再主动重连,见 realm_idle_reconnect.go。
 	closed atomic.Bool
+
+	// 质量统计与路径切换,见 conn_quality.go。
+	onConnQuality func(ConnQualityReport)
+	qualityGate   func() bool
+	onPathSwitch  func(PathSwitch)
+	// 有过一次成功建连后置位:区分建连种类 initial / redial。
+	everConnected atomic.Bool
+	// 当前路径的地址族、ResetConnection 的原因(都受 connAccess 保护)。
+	pathFamily      string
+	pathResetReason string
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -179,6 +195,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		bbrProfile:         bbrProfile,
 		realmOptions:       options.RealmOptions,
 		controlClient:      controlClient,
+		onConnQuality:      options.ConnQuality,
+		qualityGate:        options.QualityEnabled,
+		onPathSwitch:       options.PathSwitch,
 	}, nil
 }
 
@@ -238,6 +257,7 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 	discardErr := err
 	shouldDiscard := false
 	var cooldown time.Duration
+	var pathSwitch *PathSwitch
 	c.connAccess.Lock()
 	if pending.discarded {
 		shouldDiscard = true
@@ -249,7 +269,11 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 		pending.conn = conn
 		pending.err = err
 		if err == nil {
+			pathSwitch = c.notePathLocked(c.conn, conn, "")
+			c.pathResetReason = ""
 			c.conn = conn
+			conn.served.Store(true)
+			c.everConnected.Store(true)
 			c.cooldown.reset()
 		} else {
 			cooldown = c.cooldown.failed(time.Now(), err)
@@ -260,6 +284,7 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 	}
 	close(pending.done)
 	c.connAccess.Unlock()
+	c.emitPathSwitch(pathSwitch)
 
 	if shouldDiscard && conn != nil {
 		conn.closeWithError(discardErr)
@@ -315,7 +340,12 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.authenticateAndWrap(ctx, packetConn, c.serverAddr)
+	conn, err := c.authenticateAndWrap(ctx, packetConn, c.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	c.attachQuality(conn)
+	return conn, nil
 }
 
 type realmFamilyConn struct {
@@ -349,7 +379,14 @@ type realmRelayFallback struct {
 // offerNewRealmPunch 打洞并握手。allowRelay=false 只试直连（走中继期间的后台
 // 直连重试，见 realm_direct_probe.go）：不走偏好期、打洞失败不回退、握手失败不给回退上下文。
 func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clientQUICConnection, *realmRelayFallback, error) {
-	obs := c.newDialObserver()
+	kind := realm.AttemptInitial
+	switch {
+	case !allowRelay:
+		kind = realm.AttemptDirectRetry
+	case c.everConnected.Load():
+		kind = realm.AttemptRedial
+	}
+	obs := c.newDialObserver(kind)
 	defer obs.Finish()
 	// 会合面鉴权冷却 / 503 退避期内 /connect 必然直接失败：先问一句，省掉 STUN。
 	if err := c.controlClient.ConnectCooldown(c.realmOptions.RealmID); err != nil {
@@ -456,7 +493,7 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 // offerNewRealmRelay 换新 nonce 重新 /connect，跳过打洞直接走中继。
 // 是一次独立的建连：单独一条观测记录，nonce 与节点侧那条对得上。
 func (c *Client) offerNewRealmRelay(ctx context.Context, fallback *realmRelayFallback) (*clientQUICConnection, error) {
-	obs := c.newDialObserver()
+	obs := c.newDialObserver(realm.AttemptRelayFallback)
 	defer obs.Finish()
 	obs.STUNDiscovered(fallback.localAddresses)
 	localMetadata, err := realm.GeneratePunchMetadata()
@@ -521,6 +558,7 @@ func (c *Client) realmHandshake(ctx context.Context, rawConn net.PacketConn, pee
 	}
 	obs.HandshakeDone()
 	conn.family = family
+	c.attachQuality(conn)
 	c.attachStallWatch(conn, family)
 	c.watchIdleTimeout(conn, family)
 	if family == "relay" {
@@ -806,6 +844,9 @@ func (c *Client) DialConn(ctx context.Context, destination M.Socksaddr) (net.Con
 	if conn.stall != nil {
 		clientConn.stall = &streamStall{watch: conn.stall}
 	}
+	if conn.quality != nil && conn.quality.flowOpened(flowClassFromContext(ctx)) {
+		clientConn.quality = &streamQuality{conn: conn.quality}
+	}
 	return clientConn, nil
 }
 
@@ -819,6 +860,9 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	}
 	if conn.udpDisabled {
 		return nil, E.New("UDP disabled by server")
+	}
+	if conn.quality != nil {
+		conn.quality.flowOpened(flowClassFromContext(ctx))
 	}
 	var sessionID uint32
 	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
@@ -839,7 +883,11 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 // 只用于出站关闭；网络切换请用 ResetConnection。
 func (c *Client) CloseWithError(err error) error {
 	c.closed.Store(true)
+	c.connAccess.Lock()
+	current := c.conn
+	c.connAccess.Unlock()
 	c.ResetConnection(err)
+	awaitQualityReport(current)
 	return nil
 }
 
@@ -852,6 +900,7 @@ func (c *Client) ResetConnection(err error) {
 	c.connAccess.Lock()
 	conn := c.conn
 	c.conn = nil
+	c.pathResetReason = classifyCloseReason(err)
 	// 网络切换 / 出站关闭:清掉冷却,换网后第一个请求立刻重试。
 	c.cooldown.reset()
 	pending := c.pending
@@ -896,6 +945,12 @@ type clientQUICConnection struct {
 	streams atomic.Int32
 	// 直连(v4/v6)验证通过时关闭,中继连接为 nil,见 realm_direct_verify.go。
 	verified chan struct{}
+	// 质量统计(未开启时为 nil),见 conn_quality.go。qualityDone 在报告发出后关闭。
+	quality     *connQuality
+	qualityDone chan struct{}
+	// 当过 Client 的当前连接后置位。只有当过当前连接的才输出质量报告:
+	// 后台直连重试验证没通过、被丢弃的 pending 连接不承载用户流,报出去只会混淆。
+	served atomic.Bool
 }
 
 func (c *clientQUICConnection) active() bool {
@@ -926,8 +981,9 @@ type clientConn struct {
 	destination    M.Socksaddr
 	requestWritten bool
 	responseRead   bool
-	stall          *streamStall // 仅 realm 连接
-	release        func()       // 归还所属连接的流计数,只生效一次
+	stall          *streamStall   // 仅 realm 连接
+	quality        *streamQuality // 仅统计中的用户流
+	release        func()         // 归还所属连接的流计数,只生效一次
 }
 
 func (c *clientConn) NeedHandshake() bool {
@@ -942,6 +998,9 @@ func (c *clientConn) Read(p []byte) (n int, err error) {
 	if c.stall != nil {
 		c.stall.readStarted.Store(true)
 	}
+	if c.quality != nil {
+		c.quality.readStarted.Store(true)
+	}
 	status, errorMessage, err := protocol.ReadTCPResponse(c.Stream)
 	if err != nil {
 		return 0, qtls.WrapError(err)
@@ -949,6 +1008,9 @@ func (c *clientConn) Read(p []byte) (n int, err error) {
 	// 收到响应(含 remote error)= 服务端收到了这条流,连接是活的。
 	if c.stall != nil {
 		c.stall.responseReceived()
+	}
+	if c.quality != nil {
+		c.quality.responseReceived()
 	}
 	if !status {
 		err = E.New("remote error: ", errorMessage)
@@ -971,6 +1033,9 @@ func (c *clientConn) Write(p []byte) (n int, err error) {
 		if c.stall != nil {
 			c.stall.requestSent()
 		}
+		if c.quality != nil {
+			c.quality.requestSent()
+		}
 		return len(p), nil
 	}
 	n, err = c.Stream.Write(p)
@@ -991,6 +1056,9 @@ func (c *clientConn) Close() error {
 	}
 	if c.stall != nil {
 		c.stall.stop()
+	}
+	if c.quality != nil {
+		c.quality.closed()
 	}
 	c.Stream.CancelRead(0)
 	return c.Stream.Close()

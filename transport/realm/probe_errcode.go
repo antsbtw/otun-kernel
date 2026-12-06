@@ -89,6 +89,10 @@ func classifyError(err error) string {
 		return ErrCodeNoCandidates
 	case strings.Contains(msg, "no stun responses"):
 		return ErrCodeNoSTUNResponse
+	// STUN 服务器域名一个都没解析出来:原文 "no STUN servers resolved",不含 "dns" 字样,
+	// 此前落到 unknown(Apple 端 stun_unknown 的来源之一,内核 12-06 回复)。
+	case strings.Contains(msg, "no stun servers resolved"), strings.Contains(msg, "resolve stun server"):
+		return ErrCodeDNSFailure
 	case strings.Contains(msg, "no such host"), strings.Contains(msg, "dns"):
 		return ErrCodeDNSFailure
 	case strings.Contains(msg, "connection refused"):

@@ -90,11 +90,15 @@ func (c *Client) swapConn(old, next *clientQUICConnection) bool {
 		return false
 	}
 	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
 	if c.conn != old {
+		c.connAccess.Unlock()
 		return false
 	}
+	pathSwitch := c.notePathLocked(old, next, "direct_verified")
 	c.conn = next
+	next.served.Store(true)
+	c.connAccess.Unlock()
+	c.emitPathSwitch(pathSwitch)
 	return true
 }
 

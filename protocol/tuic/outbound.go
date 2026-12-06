@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing/common/uot"
 
 	otuntuic "github.com/sagernet/sing-box/overlay/tuic"
+	realmtrace "github.com/sagernet/sing-box/transport/realm"
 
 	"github.com/gofrs/uuid/v5"
 )
@@ -89,6 +90,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	// 标准面(Basic)TUIC 也出到节点延迟(N4b),路径固定 direct(用户 12-06 决定)。
+	connQuality, qualityEnabled := otuntuic.QualityOptions(logger, tag, "", func() (string, string) {
+		return realmtrace.PathDirect, ""
+	})
 	client, err := tuic.NewClient(tuic.ClientOptions{
 		Context:       ctx,
 		Dialer:        outboundDialer,
@@ -109,6 +114,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		UDPStream:         tuicUDPStream,
 		ZeroRTTHandshake:  options.ZeroRTTHandshake,
 		Heartbeat:         time.Duration(options.Heartbeat),
+		ConnQuality:       connQuality,
+		QualityEnabled:    qualityEnabled,
 	})
 	if err != nil {
 		return nil, err

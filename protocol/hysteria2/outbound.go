@@ -84,6 +84,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	emitter := qualityEmitter{logger: logger, tag: tag}
+	if options.Realm != nil {
+		emitter.realmID = options.Realm.RealmID
+	}
 	var realmOptions *realm.Options
 	if options.Realm != nil {
 		queryOptions, err := adapter.DNSQueryOptionsFrom(ctx, options.DialerOptions.DomainResolver)
@@ -117,7 +121,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 		// 挂上发起端建连观测（住宅面 punch_nonce / fail_stage 的数据源）。App 未订阅摘要、
 		// 探针开关未开时每次建连都拿到 nil 观测器，零开销。见 probe_dial_observer.go。
-		attachProbeDialObserver(realmOptions, options.Realm.RealmID)
+		attachProbeDialObserver(realmOptions, options.Realm.RealmID, tag)
 	}
 	networkList := options.Network.Build()
 	client, err := hysteria2.NewClient(hysteria2.ClientOptions{
@@ -149,6 +153,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		UDPDisabled:  !common.Contains(networkList, N.NetworkUDP),
 		BBRProfile:   options.BBRProfile,
 		RealmOptions: realmOptions,
+		// 服务质量统计(N1b、N2、N4b、N5)与路径切换事件,见 quality.go。
+		// 没人要事件时(没注册出口、没开日志行)QualityEnabled 返回 false,不建统计。
+		ConnQuality:    emitter.connQuality,
+		QualityEnabled: emitter.enabled,
+		PathSwitch:     emitter.pathSwitch,
 	})
 	if err != nil {
 		return nil, err
@@ -183,7 +192,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.client.DialConn(ctx, destination)
+		return h.client.DialConn(hysteria2.ContextWithFlowClass(ctx, classifyFlow(ctx, destination)), destination)
 	case N.NetworkUDP:
 		conn, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -197,7 +206,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	return h.client.ListenPacket(ctx)
+	return h.client.ListenPacket(hysteria2.ContextWithFlowClass(ctx, classifyFlow(ctx, destination)))
 }
 
 func (h *Outbound) InterfaceUpdated() {

@@ -16,6 +16,7 @@ package tuic
 import (
 	"context"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/transport/realm"
 	"github.com/antsbtw/otun-s/underlay"
@@ -98,6 +99,8 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 	// 否则 App 注册了 sink 却唯独 tuic 不出埋点 —— 六协议的尺子就不齐了。
 	// 判 TraceSinkEnabled() 而非 Session()!=nil：此处只决定走哪条 punchFn，
 	// 真正的 Trace 由闭包内每次惰性打洞各自创建（见上方注释）。
+	// lastPath:最近一次打洞的路径,只有打洞走带 trace 的分支时才有(App 注册了摘要出口)。
+	var lastPath atomic.Pointer[[2]string]
 	punchFn := realm.Punch
 	if realm.ProbeTraceEnabled() || realm.TraceSinkEnabled() || opts.Mode != realm.ModeNormal || opts.Trace != nil {
 		mode := opts.Mode
@@ -109,6 +112,9 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 				realm.Emit(cfg.Logger, trace)
 				return nil, err
 			}
+			// 记下这次打洞落在哪条路上,给连接质量事件用(N4b,见 quality.go)。
+			path, family := trace.PathInfo()
+			lastPath.Store(&[2]string{path, family})
 			// 打洞成功即输出：隧道是否可用由 prober 经真实往返判定，内核不自报 ok。
 			realm.Emit(cfg.Logger, trace)
 			return punched, nil
@@ -121,6 +127,12 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		}
 	}
 	lazy := underlay.NewLazyDialer(opts.Realm, opts.RealmID, punchFn)
+	connQuality, qualityEnabled := QualityOptions(opts.Realm.Logger, opts.OutboundTag, opts.RealmID, func() (string, string) {
+		if p := lastPath.Load(); p != nil {
+			return p[0], p[1]
+		}
+		return "", ""
+	})
 	inner, err := tuic.NewClient(tuic.ClientOptions{
 		Context:           ctx,
 		Dialer:            lazy,
@@ -131,6 +143,8 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		CongestionControl: opts.CongestionControl,
 		UDPStream:         opts.UDPStream,
 		ZeroRTTHandshake:  opts.ZeroRTTHandshake,
+		ConnQuality:       connQuality,
+		QualityEnabled:    qualityEnabled,
 	})
 	if err != nil {
 		return nil, E.Cause(err, "create tuic client")

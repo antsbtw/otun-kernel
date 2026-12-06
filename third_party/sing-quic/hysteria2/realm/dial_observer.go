@@ -32,3 +32,21 @@ type DialObserver interface {
 	// Finish:本次建连结束(成功或失败),观测器在此输出。恰好一次。
 	Finish()
 }
+
+// 建连种类(服务质量对齐 v0.3,摘要字段 attempt_kind)。
+const (
+	// AttemptInitial:客户端第一次建连(还没有成功过)。
+	AttemptInitial = "initial"
+	// AttemptRedial:成功过之后再建连(连接断开、僵死、空闲超时、换网之后)。
+	AttemptRedial = "redial"
+	// AttemptRelayFallback:打洞后握手失败,换新编号重新会合、改走中继。
+	AttemptRelayFallback = "relay_fallback"
+	// AttemptDirectRetry:走中继期间的后台直连重试。
+	AttemptDirectRetry = "direct_retry"
+)
+
+// AttemptKindObserver 是 DialObserver 的可选扩展:建连开始时告诉观测器这是哪种建连。
+// 可选接口而不是加进 DialObserver,是为了不改既有实现。
+type AttemptKindObserver interface {
+	AttemptKind(kind string)
+}
