@@ -358,6 +358,17 @@ type realmFamilyConn struct {
 	ipv4           bool
 	conn           net.PacketConn
 	localAddresses []netip.AddrPort
+	// stunResponses:这一族收到的 STUN 回应数(去重前),判 NAT 类型用。
+	stunResponses int
+}
+
+// realmNATGuess 按地址族推断 NAT 类型(只用于统计)。
+func realmNATGuess(families []*realmFamilyConn) string {
+	results := make([]realm.STUNFamilyResult, 0, len(families))
+	for _, family := range families {
+		results = append(results, realm.STUNFamilyResult{Addresses: family.localAddresses, Responses: family.stunResponses})
+	}
+	return realm.GuessNATType(results)
 }
 
 // offerNewRealm 是住宅面建连入口。打洞成功但握手失败时，换新 nonce 重新
@@ -379,6 +390,7 @@ func (c *Client) offerNewRealm(ctx context.Context) (*clientQUICConnection, erro
 // realmRelayFallback 是「打洞成功、握手失败」后改走中继所需的上下文。
 type realmRelayFallback struct {
 	localAddresses []netip.AddrPort
+	natGuess       string
 }
 
 // offerNewRealmPunch 打洞并握手。allowRelay=false 只试直连（走中继期间的后台
@@ -409,6 +421,8 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 		return nil, nil, err
 	}
 	obs.STUNDiscovered(localAddresses)
+	natGuess := realmNATGuess(surviving)
+	obs.NATTypeGuessed(natGuess)
 	closeSurviving := func() {
 		for _, family := range surviving {
 			_ = family.conn.Close()
@@ -494,7 +508,7 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 			return nil, nil, err
 		}
 		c.realmWarn("realm: falling back to relay with a fresh rendezvous")
-		return nil, &realmRelayFallback{localAddresses: localAddresses}, err
+		return nil, &realmRelayFallback{localAddresses: localAddresses, natGuess: natGuess}, err
 	}
 	// 握手成功不清零失败计数：要等直连验证通过（见 realm_direct_verify.go）。
 	return conn, nil, nil
@@ -506,6 +520,7 @@ func (c *Client) offerNewRealmRelay(ctx context.Context, fallback *realmRelayFal
 	obs := c.newDialObserver(realm.AttemptRelayFallback)
 	defer obs.Finish()
 	obs.STUNDiscovered(fallback.localAddresses)
+	obs.NATTypeGuessed(fallback.natGuess)
 	localMetadata, err := realm.GeneratePunchMetadata()
 	if err != nil {
 		obs.Failed("rendezvous", err)
@@ -647,9 +662,10 @@ func (c *Client) realmDiscoverFamilies(ctx context.Context, families []*realmFam
 		return nil, nil, E.Cause(err, "resolve STUN servers")
 	}
 	type discoverResult struct {
-		idx   int
-		addrs []netip.AddrPort
-		err   error
+		idx       int
+		addrs     []netip.AddrPort
+		responses int
+		err       error
 	}
 	// ★各地址族并发探测,但**不等最慢的那一族**:某一族先拿到反射地址后,另一族最多再等
 	// realmFamilyDiscoverGrace;到点没结果就取消它(cancel ctx + 把读 deadline 拨到现在让
@@ -673,8 +689,8 @@ func (c *Client) realmDiscoverFamilies(ctx context.Context, families []*realmFam
 					servers = append(servers, server)
 				}
 			}
-			addrs, discoverErr := realm.Discover(familyCtx, family.conn, servers)
-			resultCh <- discoverResult{idx: i, addrs: addrs, err: discoverErr}
+			addrs, responses, discoverErr := realm.DiscoverCounted(familyCtx, family.conn, servers)
+			resultCh <- discoverResult{idx: i, addrs: addrs, responses: responses, err: discoverErr}
 		}()
 	}
 	results := make([]discoverResult, len(families))
@@ -713,6 +729,7 @@ func (c *Client) realmDiscoverFamilies(ctx context.Context, families []*realmFam
 			continue
 		}
 		family.localAddresses = result.addrs
+		family.stunResponses = result.responses
 		surviving = append(surviving, family)
 		union = append(union, result.addrs...)
 	}

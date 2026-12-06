@@ -38,6 +38,11 @@ func (o *probeDialObserver) AttemptKind(kind string) {
 	o.trace.SetAttemptKind(kind)
 }
 
+// NATTypeGuessed:sing-quic 按地址族、按回应数推断的 NAT 类型(空串 = 判不了)。
+func (o *probeDialObserver) NATTypeGuessed(guess string) {
+	o.trace.SetNATTypeGuess(guess)
+}
+
 func (o *probeDialObserver) STUNDiscovered(localAddresses []netip.AddrPort) {
 	o.trace.STUNDone(localAddresses, o.stunServers)
 }

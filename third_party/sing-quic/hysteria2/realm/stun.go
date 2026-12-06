@@ -71,12 +71,20 @@ type stunRequest struct {
 }
 
 func Discover(ctx context.Context, conn net.PacketConn, servers []netip.AddrPort) ([]netip.AddrPort, error) {
+	addresses, _, err := DiscoverCounted(ctx, conn, servers)
+	return addresses, err
+}
+
+// DiscoverCounted 同 Discover,另外返回收到了几个 STUN 回应(去重前)。
+// 返回的地址是去重后的:锥形 NAT 下两台服务器看到同一个映射,只剩一个地址,
+// 单看地址数分不出"锥形"和"只有一台回了"。判 NAT 类型要用回应数,见 GuessNATType。
+func DiscoverCounted(ctx context.Context, conn net.PacketConn, servers []netip.AddrPort) ([]netip.AddrPort, int, error) {
 	if len(servers) == 0 {
-		return nil, E.New("no STUN servers")
+		return nil, 0, E.New("no STUN servers")
 	}
 	requests, err := buildSTUNRequests(servers)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() {
 		_ = conn.SetReadDeadline(time.Time{})
@@ -116,6 +124,33 @@ func Discover(ctx context.Context, conn net.PacketConn, servers []netip.AddrPort
 	return runDiscoveryAttempts(ctx, conn, requests, runAttempt)
 }
 
+// GuessNATType 按地址族判 NAT 类型,只用于统计(摘要的 nat_type),不用于建连决策。
+// 每族:去重后有两个以上不同映射 → symmetric;只有一个映射、且至少两台服务器回了 → cone;
+// 其余(只有一台回、没有回应)→ 判不了。各族合并:任一族 symmetric 即 symmetric,
+// 否则任一族 cone 即 cone,否则返回空串。
+// 🔴 不能把 v4、v6 的地址放在一起比:双栈设备两族的地址必然不同,会被误判成 symmetric。
+func GuessNATType(families []STUNFamilyResult) string {
+	cone := false
+	for _, family := range families {
+		switch {
+		case len(family.Addresses) >= 2:
+			return "symmetric"
+		case len(family.Addresses) == 1 && family.Responses >= 2:
+			cone = true
+		}
+	}
+	if cone {
+		return "cone"
+	}
+	return ""
+}
+
+// STUNFamilyResult 是一个地址族的 STUN 结果(去重后的地址、去重前的回应数)。
+type STUNFamilyResult struct {
+	Addresses []netip.AddrPort
+	Responses int
+}
+
 func DiscoverDemuxed(ctx context.Context, conn *PunchPacketConn, servers []netip.AddrPort) ([]netip.AddrPort, error) {
 	if len(servers) == 0 {
 		return nil, E.New("no STUN servers")
@@ -150,7 +185,8 @@ func DiscoverDemuxed(ctx context.Context, conn *PunchPacketConn, servers []netip
 		}
 		return addresses, nil
 	}
-	return runDiscoveryAttempts(ctx, conn, requests, runAttempt)
+	addresses, _, err := runDiscoveryAttempts(ctx, conn, requests, runAttempt)
+	return addresses, err
 }
 
 func buildSTUNRequests(servers []netip.AddrPort) ([]stunRequest, error) {
@@ -201,7 +237,7 @@ func runDiscoveryAttempts(
 	conn net.PacketConn,
 	requests []stunRequest,
 	runAttempt func(deadline time.Time, pending map[stun.TransactionID]struct{}) ([]netip.AddrPort, error),
-) ([]netip.AddrPort, error) {
+) ([]netip.AddrPort, int, error) {
 	attemptTimeouts := []time.Duration{
 		500 * time.Millisecond,
 		2 * time.Second,
@@ -213,6 +249,7 @@ func runDiscoveryAttempts(
 	}
 	seen := make(map[netip.AddrPort]bool)
 	var result []netip.AddrPort
+	responses := 0
 	var lastErr error
 	for _, attemptTimeout := range attemptTimeouts {
 		err := ctx.Err()
@@ -229,6 +266,7 @@ func runDiscoveryAttempts(
 		}
 		deadline := time.Now().Add(attemptTimeout)
 		addresses, attemptErr := runAttempt(deadline, pending)
+		responses += len(addresses)
 		for _, address := range addresses {
 			if !seen[address] {
 				seen[address] = true
@@ -240,14 +278,14 @@ func runDiscoveryAttempts(
 				lastErr = attemptErr
 				break
 			}
-			return nil, attemptErr
+			return nil, responses, attemptErr
 		}
 	}
 	if len(result) > 0 {
-		return result, nil
+		return result, responses, nil
 	}
 	if lastErr != nil {
-		return nil, lastErr
+		return nil, responses, lastErr
 	}
-	return nil, E.New("no STUN responses received")
+	return nil, responses, E.New("no STUN responses received")
 }

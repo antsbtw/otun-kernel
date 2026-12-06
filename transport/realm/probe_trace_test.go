@@ -43,6 +43,8 @@ func TestTraceSuccessPathPopulatesAllStages(t *testing.T) {
 		netip.MustParseAddrPort("117.181.51.12:54321"),
 	}
 	trace.STUNDone(srflx, []string{"stun.l.google.com:19302"})
+	// NAT 类型由 sing-quic 按地址族、按回应数推断后单独告诉 trace(squic.GuessNATType)。
+	trace.SetNATTypeGuess(string(NATTypeCone))
 	trace.RendezvousDone([]netip.AddrPort{netip.MustParseAddrPort("13.214.21.114:51820")})
 	trace.CandidatesComputed([]netip.AddrPort{netip.MustParseAddrPort("13.214.21.114:51820")})
 	trace.HelloSent()

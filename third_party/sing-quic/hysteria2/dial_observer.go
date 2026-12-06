@@ -30,6 +30,12 @@ func (o dialObserver) STUNDiscovered(localAddresses []netip.AddrPort) {
 	}
 }
 
+func (o dialObserver) NATTypeGuessed(guess string) {
+	if natObserver, ok := o.inner.(realm.NATTypeObserver); ok && natObserver != nil {
+		natObserver.NATTypeGuessed(guess)
+	}
+}
+
 func (o dialObserver) RendezvousDone(peerAddresses []netip.AddrPort, metadata realm.PunchMetadata) {
 	if o.inner != nil {
 		o.inner.RendezvousDone(peerAddresses, metadata)

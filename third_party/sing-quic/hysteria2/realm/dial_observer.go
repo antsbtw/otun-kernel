@@ -50,3 +50,9 @@ const (
 type AttemptKindObserver interface {
 	AttemptKind(kind string)
 }
+
+// NATTypeObserver 是 DialObserver 的可选扩展:STUN 完成后告诉观测器 NAT 类型的推断
+// (GuessNATType 的结果;判不了时为空串),只用于统计。
+type NATTypeObserver interface {
+	NATTypeGuessed(guess string)
+}

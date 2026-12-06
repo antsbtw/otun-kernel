@@ -170,7 +170,26 @@ func (t *Trace) STUNDone(srflx []netip.AddrPort, serversUsed []string) {
 	t.stageDone(&t.Stages.STUNMs)
 	t.Punch.STUNServerUsed = serversUsed
 	t.Punch.LocalSrflx = addrPortsToStrings(srflx)
-	t.Punch.NATTypeGuess = guessNATType(srflx)
+}
+
+// SetNATTypeGuess 记 NAT 类型推断(squic.GuessNATType 按地址族、按回应数判;空串 = 判不了)。
+// 🔴 不再在 STUNDone 里用 guessNATType(并集):反射地址是去重后的,锥形 NAT 只剩一个地址、
+// 永远判不出 cone,摘要里就没有 nat_type(Apple 12-06 真机);双栈时 v4、v6 地址放在一起比,
+// 又会误判成 symmetric。guessNATType 仍只给五协议"对称 NAT 时和中继竞速"的建连决策用,行为不变。
+func (t *Trace) SetNATTypeGuess(guess string) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	switch guess {
+	case string(NATTypeCone):
+		t.Punch.NATTypeGuess = NATTypeCone
+	case string(NATTypeSymmetric):
+		t.Punch.NATTypeGuess = NATTypeSymmetric
+	default:
+		t.Punch.NATTypeGuess = NATTypeUnknown
+	}
 }
 
 // RendezvousDone 记录会合面协商结果（阶段 [2]）。

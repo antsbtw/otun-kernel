@@ -182,6 +182,7 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 	// 🔴 那个映射(transactionID→server)在 squic.Discover 内部且不导出，
 	// kernel 侧拿不到。宁可少记一个字段，也不编造一个看着精确的假值。
 	trace.STUNDone(localAddresses, cfg.STUNServers)
+	trace.SetNATTypeGuess(natGuess(surviving))
 
 	closeSurviving := func() {
 		for _, f := range surviving {
@@ -357,6 +358,17 @@ type familyConn struct {
 	ipv4           bool
 	conn           net.PacketConn
 	localAddresses []netip.AddrPort
+	// stunResponses:这一族收到的 STUN 回应数(去重前),判 NAT 类型用。
+	stunResponses int
+}
+
+// natGuess 按地址族推断 NAT 类型,只用于摘要的 nat_type(见 Trace.SetNATTypeGuess)。
+func natGuess(families []*familyConn) string {
+	results := make([]squic.STUNFamilyResult, 0, len(families))
+	for _, f := range families {
+		results = append(results, squic.STUNFamilyResult{Addresses: f.localAddresses, Responses: f.stunResponses})
+	}
+	return squic.GuessNATType(results)
 }
 
 func openFamilies(ctx context.Context, cfg Config) ([]*familyConn, error) {
@@ -426,9 +438,10 @@ func discoverFamilies(ctx context.Context, cfg Config, families []*familyConn) (
 		return nil, nil, E.Cause(err, "resolve STUN servers")
 	}
 	type discoverResult struct {
-		idx   int
-		addrs []netip.AddrPort
-		err   error
+		idx       int
+		addrs     []netip.AddrPort
+		responses int
+		err       error
 	}
 	// ★各地址族并发探测,但**不等最慢的那一族**:某一族先拿到反射地址后,另一族最多再等
 	// familyDiscoverGrace;到点没结果就取消它(cancel ctx + 把读 deadline 拨到现在让 ReadFrom
@@ -448,8 +461,8 @@ func discoverFamilies(ctx context.Context, cfg Config, families []*familyConn) (
 					servers = append(servers, server)
 				}
 			}
-			addrs, discoverErr := squic.Discover(familyCtx, f.conn, servers)
-			resultCh <- discoverResult{idx: i, addrs: addrs, err: discoverErr}
+			addrs, responses, discoverErr := squic.DiscoverCounted(familyCtx, f.conn, servers)
+			resultCh <- discoverResult{idx: i, addrs: addrs, responses: responses, err: discoverErr}
 		}()
 	}
 	results := make([]discoverResult, len(families))
@@ -488,6 +501,7 @@ func discoverFamilies(ctx context.Context, cfg Config, families []*familyConn) (
 			continue
 		}
 		f.localAddresses = result.addrs
+		f.stunResponses = result.responses
 		surviving = append(surviving, f)
 		union = append(union, result.addrs...)
 	}
