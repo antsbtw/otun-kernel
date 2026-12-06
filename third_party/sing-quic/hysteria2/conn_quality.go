@@ -34,7 +34,10 @@ const (
 	qualityWindow = 30 * time.Second
 	// probeCandidateWindow:按域名认出的"疑似探测"流,只在就绪后这段时间内当探测排除;
 	// 之后同名域名的流按用户流算(用户自己也会访问 baidu、qq)。
-	probeCandidateWindow = 10 * time.Second
+	// 取整个 N2 窗口:N1 改为"30 秒内成功一次就算"后,App 的重试会分布在整个 30 秒里
+	// (Apple 12-06 核对:现行 3 次重试的第 3 次约在第 13 秒)。代价是用户自己在头 30 秒
+	// 访问探测域名不算用户流,这本来就是 kernel_approx 的近似误差,专用探测域名建好后消除。
+	probeCandidateWindow = qualityWindow
 	// rttSampleInterval / maxRTTSamples:N4b 采样节奏与上限(约 5.6 小时,超过后只保留前面的)。
 	rttSampleInterval = 10 * time.Second
 	maxRTTSamples     = 2048
