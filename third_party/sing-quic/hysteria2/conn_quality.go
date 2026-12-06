@@ -302,7 +302,7 @@ func (c *Client) attachQuality(conn *clientQUICConnection) {
 	finish := func() {
 		defer close(conn.qualityDone)
 		if conn.served.Load() {
-			report(quality.report(realmConn, conn.family, conn.closeReason()))
+			report(quality.report(realmConn, conn.family, c.connCloseReason(conn)))
 		}
 	}
 	go func() {
@@ -338,6 +338,18 @@ func awaitQualityReport(conn *clientQUICConnection) {
 	case <-conn.qualityDone:
 	case <-timer.C:
 	}
+}
+
+// connCloseReason 是 conn 的结束原因,加上客户端知道的网络状态:
+// 关 Wi-Fi 后内核先收到"没有默认网卡"(网络暂停,但不会重置出站),连接在无网期间
+// 才因写失败或空闲超时结束,错误本身不一定看得出是断网(安卓真机 12-06,相隔约 9.5 秒)。
+// 出站关闭(closed)仍记 closed。
+func (c *Client) connCloseReason(conn *clientQUICConnection) string {
+	reason := conn.closeReason()
+	if reason != "closed" && reason != "network_change" && c.networkDown != nil && c.networkDown() {
+		return "network_change"
+	}
+	return reason
 }
 
 // closeReason 把连接结束的原因归成短码。
@@ -422,7 +434,7 @@ func (c *Client) notePathLocked(old, next *clientQUICConnection, reason string) 
 	}
 	if reason == "" {
 		if old != nil {
-			reason = old.closeReason()
+			reason = c.connCloseReason(old)
 		} else if c.pathResetReason != "" {
 			reason = c.pathResetReason
 		} else {

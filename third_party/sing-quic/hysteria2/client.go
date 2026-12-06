@@ -61,6 +61,9 @@ type ClientOptions struct {
 	QualityEnabled func() bool
 	// PathSwitch 非 nil → realm 当前连接换了地址族时回调(见 conn_quality.go)。回调不得阻塞。
 	PathSwitch func(PathSwitch)
+	// NetworkDown 非 nil → 连接结束时问一次"现在是否没有默认网卡"(内核的网络暂停状态);
+	// 是则结束原因记 network_change。只影响统计,不改连接行为。
+	NetworkDown func() bool
 }
 
 type Client struct {
@@ -105,6 +108,7 @@ type Client struct {
 	onConnQuality func(ConnQualityReport)
 	qualityGate   func() bool
 	onPathSwitch  func(PathSwitch)
+	networkDown   func() bool
 	// 有过一次成功建连后置位:区分建连种类 initial / redial。
 	everConnected atomic.Bool
 	// 当前路径的地址族、ResetConnection 的原因(都受 connAccess 保护)。
@@ -198,6 +202,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		onConnQuality:      options.ConnQuality,
 		qualityGate:        options.QualityEnabled,
 		onPathSwitch:       options.PathSwitch,
+		networkDown:        options.NetworkDown,
 	}, nil
 }
 

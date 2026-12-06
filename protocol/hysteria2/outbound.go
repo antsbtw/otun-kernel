@@ -158,6 +158,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ConnQuality:    emitter.connQuality,
 		QualityEnabled: emitter.enabled,
 		PathSwitch:     emitter.pathSwitch,
+		NetworkDown:    networkDownFunc(ctx),
 	})
 	if err != nil {
 		return nil, err

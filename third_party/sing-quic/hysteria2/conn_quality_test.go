@@ -217,3 +217,27 @@ func TestNotePathLockedRealm(t *testing.T) {
 		t.Fatalf("got %+v", ev)
 	}
 }
+
+func TestConnCloseReasonNetworkDown(t *testing.T) {
+	newConn := func(err error) *clientQUICConnection {
+		conn := &clientQUICConnection{connDone: make(chan struct{}), connErr: err}
+		close(conn.connDone)
+		return conn
+	}
+	down := false
+	c := &Client{networkDown: func() bool { return down }}
+	if got := c.connCloseReason(newConn(errors.New("something else"))); got != "conn_closed" {
+		t.Fatalf("network up: got %q", got)
+	}
+	down = true
+	if got := c.connCloseReason(newConn(errors.New("something else"))); got != "network_change" {
+		t.Fatalf("network down: got %q", got)
+	}
+	if got := c.connCloseReason(newConn(os.ErrClosed)); got != "closed" {
+		t.Fatalf("outbound close must stay closed: got %q", got)
+	}
+	c.networkDown = nil
+	if got := c.connCloseReason(newConn(errors.New("x"))); got != "conn_closed" {
+		t.Fatalf("no network state: got %q", got)
+	}
+}

@@ -13,6 +13,8 @@ import (
 	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 // classifyFlow 给一次拨号归类,决定它算不算 N2 的用户流量:
@@ -123,4 +125,14 @@ func (e qualityEmitter) pathSwitch(event hysteria2.PathSwitch) {
 		To:       event.To,
 		Reason:   event.Reason,
 	})
+}
+
+// networkDownFunc 返回"现在是否没有默认网卡"的查询(内核网络暂停状态),给连接结束原因用。
+// 没有 pause 管理器时返回 nil。
+func networkDownFunc(ctx context.Context) func() bool {
+	manager := service.FromContext[pause.Manager](ctx)
+	if manager == nil {
+		return nil
+	}
+	return manager.IsNetworkPaused
 }
