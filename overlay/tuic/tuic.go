@@ -101,24 +101,42 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 	// 真正的 Trace 由闭包内每次惰性打洞各自创建（见上方注释）。
 	// lastPath:最近一次打洞的路径,只有打洞走带 trace 的分支时才有(App 注册了摘要出口)。
 	var lastPath atomic.Pointer[[2]string]
-	punchFn := realm.Punch
-	if realm.ProbeTraceEnabled() || realm.TraceSinkEnabled() || opts.Mode != realm.ModeNormal || opts.Trace != nil {
-		mode := opts.Mode
-		injected := opts.Trace
-		punchFn = func(ctx context.Context, cfg realm.Config, realmID string) (*realm.PunchedConn, error) {
-			trace := realm.SessionOr(injected, realmID, "tuic")
-			punched, err := realm.PunchTracedWithMode(ctx, cfg, realmID, trace, mode)
-			if err != nil {
-				realm.Emit(cfg.Logger, trace)
-				return nil, err
-			}
-			// 记下这次打洞落在哪条路上,给连接质量事件用(N4b,见 quality.go)。
-			path, family := trace.PathInfo()
-			lastPath.Store(&[2]string{path, family})
-			// 打洞成功即输出：隧道是否可用由 prober 经真实往返判定，内核不自报 ok。
-			realm.Emit(cfg.Logger, trace)
-			return punched, nil
+	// 直连连败改走中继(issue #12,见 relay_preference.go)。只在生产路径(ModeNormal)生效,
+	// 探针指定的 PunchOnly / RelayOnly 照原样。
+	preference := newRelayPreference(opts.Realm.Logger)
+	mode := opts.Mode
+	injected := opts.Trace
+	// 每次打洞都带一份 trace:要靠它知道这次走的是直连还是中继。没开埋点时用私有 trace,
+	// 不输出(Emit(nil) 是空操作),摘要行为与原先一致。
+	punchOnce := func(ctx context.Context, cfg realm.Config, realmID string, punchMode realm.PunchMode) (*realm.PunchedConn, error) {
+		emitted := realm.SessionOr(injected, realmID, "tuic")
+		trace := emitted
+		if trace == nil {
+			trace = realm.NewTrace(realmID, "tuic")
 		}
+		punched, err := realm.PunchTracedWithMode(ctx, cfg, realmID, trace, punchMode)
+		// 打洞结束即输出:隧道是否可用由 prober 经真实往返判定,内核不自报 ok。
+		realm.Emit(cfg.Logger, emitted)
+		if err != nil {
+			return nil, err
+		}
+		// 记下这次打洞落在哪条路上,给连接质量事件(N4b,见 quality.go)和中继偏好用。
+		path, family := trace.PathInfo()
+		lastPath.Store(&[2]string{path, family})
+		preference.punched(path == realm.PathRelay)
+		return punched, nil
+	}
+	punchFn := func(ctx context.Context, cfg realm.Config, realmID string) (*realm.PunchedConn, error) {
+		if mode == realm.ModeNormal && preference.preferRelay() {
+			punched, err := punchOnce(ctx, cfg, realmID, realm.ModeRelayOnly)
+			if err == nil {
+				return punched, nil
+			}
+			if cfg.Logger != nil {
+				cfg.Logger.Warn("realm tuic: relay preferred but failed, punching anyway: ", err)
+			}
+		}
+		return punchOnce(ctx, cfg, realmID, mode)
 	}
 	if opts.OutboundTag != "" {
 		innerPunch, tag := punchFn, opts.OutboundTag
@@ -145,6 +163,7 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		ZeroRTTHandshake:  opts.ZeroRTTHandshake,
 		ConnQuality:       connQuality,
 		QualityEnabled:    qualityEnabled,
+		HandshakeDone:     preference.handshakeDone,
 	})
 	if err != nil {
 		return nil, E.Cause(err, "create tuic client")

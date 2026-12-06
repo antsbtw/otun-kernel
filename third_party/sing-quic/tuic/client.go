@@ -35,6 +35,9 @@ type ClientOptions struct {
 	ConnQuality func(ConnRTTReport)
 	// QualityEnabled 非 nil 时,连接成为当前连接时问一次是否统计。
 	QualityEnabled func() bool
+	// HandshakeDone 非 nil 时,每次建连的 QUIC 握手结束后回调一次(成功 err=nil)。
+	// 建连被取消(出站关闭、复位)时不回调。住宅面用它判"打洞成功、握手失败"(连败改走中继)。
+	HandshakeDone func(err error)
 }
 
 type Client struct {
@@ -56,6 +59,7 @@ type Client struct {
 
 	onConnQuality func(ConnRTTReport)
 	qualityGate   func() bool
+	handshakeDone func(err error)
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -89,6 +93,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		heartbeat:         options.Heartbeat,
 		onConnQuality:     options.ConnQuality,
 		qualityGate:       options.QualityEnabled,
+		handshakeDone:     options.HandshakeDone,
 	}, nil
 }
 
@@ -178,6 +183,9 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 		quicConn, err = qtls.DialEarly(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), c.tlsConfig, c.quicConfig)
 	} else {
 		quicConn, err = qtls.Dial(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), c.tlsConfig, c.quicConfig)
+	}
+	if c.handshakeDone != nil && ctx.Err() == nil {
+		c.handshakeDone(err)
 	}
 	if err != nil {
 		udpConn.Close()
