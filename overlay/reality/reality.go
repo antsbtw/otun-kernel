@@ -28,8 +28,8 @@ import (
 	"context"
 	"net"
 
-	"github.com/sagernet/sing-box/transport/realm"
 	"github.com/antsbtw/otun-s/underlay"
+	"github.com/sagernet/sing-box/transport/realm"
 
 	sbtls "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-vmess/vless"
@@ -64,6 +64,10 @@ type Options struct {
 
 	// Trace 探针注入的埋点。非 nil 时用它；nil 时保持 env 驱动的 realm.Session。
 	Trace *realm.Trace
+
+	// RelayPreference 是出站的打洞连败计数(#15 第 1 条,见 transport/realm/relay_preference.go)。
+	// nil = 不启用,行为与原先一样。
+	RelayPreference *realm.RelayPreference
 }
 
 // Client is a Reality+VLESS overlay bound to one punched hole. Build with Dial;
@@ -91,18 +95,16 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		return nil, E.Cause(err, "create vless client")
 	}
 	// 埋点：未开启时 trace 为 nil，以下所有 trace 调用都是 no-op（生产路径零影响）。
-	trace := realm.SessionOr(opts.Trace, opts.RealmID, "reality")
-	punched, err := realm.PunchTracedWithMode(ctx, opts.Realm, opts.RealmID, trace, opts.Mode)
+	punched, trace, handshakeDone, err := realm.PunchPreferring(ctx, opts.Realm, opts.RealmID, "reality", opts.Trace, opts.Mode, opts.RelayPreference)
 	if err != nil {
-		// 阶段归类已在 PunchTraced 内部完成（stun/rendezvous/candidate/punch），
-		// 这里只负责输出。
-		realm.Emit(opts.Realm.Logger, trace)
+		// 阶段归类在 PunchTraced 内部完成，埋点已由 PunchPreferring 输出。
 		return nil, E.Cause(err, "punch")
 	}
 	// M4: reliable stream over the hole.
 	wrap, err := underlay.WrapStreamFromPunch(ctx, underlay.FromPunch(punched), opts.WrapTLS)
 	if err != nil {
 		_ = punched.Close()
+		handshakeDone(err)
 		realm.FailAndEmit(opts.Realm.Logger, trace, realm.FailStageHandshake, err)
 		return nil, E.Cause(err, "wrap stream")
 	}
@@ -110,11 +112,13 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 	tlsConn, err := sbtls.ClientHandshake(ctx, wrap, opts.Reality)
 	if err != nil {
 		_ = wrap.Close()
+		handshakeDone(err)
 		realm.FailAndEmit(opts.Realm.Logger, trace, realm.FailStageHandshake, err)
 		return nil, E.Cause(err, "reality handshake")
 	}
 	// ★ 内层 Reality 握手完成才算隧道建立 —— Reality 是双层 TLS，
 	// 只到 wrap 层就报成功会把「外层通、内层挂」误报成好节点。
+	handshakeDone(nil)
 	realm.HandshakeDoneAndEmit(opts.Realm.Logger, trace)
 	return &Client{vless: vlessClient, tls: tlsConn, wrap: wrap}, nil
 }

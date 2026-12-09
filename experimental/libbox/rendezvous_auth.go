@@ -54,3 +54,20 @@ func SetRendezvousAuthSink(sink RendezvousAuthSink) {
 func ResetRendezvousCooldown() {
 	squic.ResetConnectGuard()
 }
+
+// RendezvousStats 返回各出站的会合面 /connect 累计计数（Apple 需求单 K4、service-quality #15），
+// JSON 数组，每项：
+//
+//	{"outbound_tag","realm_id","rendezvous_requests","rendezvous_rate_limited"}
+//
+// rendezvous_requests 是真正发出的 /connect 次数（含 503 后的重试，冷却期内没发出的不算），
+// rendezvous_rate_limited 是其中会合面回 503 的次数。从进程启动起只增不减，
+// ResetRendezvousCooldown 不清它。App 在会话开始、结束各读一次，相减即本会话的数。
+// hy2 与五协议都计。字段只增不改。
+func RendezvousStats() string {
+	encoded, err := json.Marshal(squic.ConnectStats())
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}

@@ -23,6 +23,8 @@ import (
 type realmDialer struct {
 	// outboundTag 是本出站的 tag，拨号时挂进 ctx，供会合面鉴权失败上报（outbound_tag）。
 	outboundTag string
+	// preference:本出站的打洞连败计数(#15 第 1 条);InterfaceUpdated 时清零。
+	preference  *otunrealmlib.RelayPreference
 	realmConfig otunrealmlib.Config
 	realmID     string
 	wrapTLS     tls.Config
@@ -59,6 +61,7 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, tag string, o
 	return &realmDialer{
 		outboundTag: tag,
 		realmConfig: realmConfig,
+		preference:  otunrealmlib.NewRelayPreference(realmConfig.Logger, tag),
 		realmID:     options.Realm.RealmID,
 		wrapTLS:     wrapTLS,
 		uuid:        options.UUID,
@@ -70,12 +73,13 @@ func newRealmDialer(ctx context.Context, logger log.ContextLogger, tag string, o
 func (d *realmDialer) DialConn(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
 	ctx = otunrealmlib.ContextWithOutboundTag(ctx, d.outboundTag)
 	overlayConn, err := otunvmess.Dial(ctx, otunvmess.Options{
-		Realm:    d.realmConfig,
-		RealmID:  d.realmID,
-		WrapTLS:  d.wrapTLS,
-		UUID:     d.uuid,
-		Security: d.security,
-		AlterId:  d.alterID,
+		RelayPreference: d.preference,
+		Realm:           d.realmConfig,
+		RealmID:         d.realmID,
+		WrapTLS:         d.wrapTLS,
+		UUID:            d.uuid,
+		Security:        d.security,
+		AlterId:         d.alterID,
 	})
 	if err != nil {
 		return nil, E.Cause(err, "vmess-realm dial")

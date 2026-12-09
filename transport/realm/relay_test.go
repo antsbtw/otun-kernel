@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,6 +18,8 @@ type fakeRelay struct {
 	routes  map[netip.AddrPort]netip.AddrPort
 	// ackJoin=false 模拟"中继收到 join 但对端始终不来"（不回 ack）。
 	ackJoin bool
+	// joins 是收到的 join 包数(含重发)。
+	joins atomic.Int32
 }
 
 func startFakeRelay(t *testing.T, ackJoin bool) *fakeRelay {
@@ -60,6 +63,7 @@ func (r *fakeRelay) serve() {
 		}
 		var nonce [relayNonceLen]byte
 		copy(nonce[:], payload[4:])
+		r.joins.Add(1)
 		if !r.ackJoin {
 			continue // 永不配对，用于测超时
 		}
@@ -233,3 +237,29 @@ func TestPunchTracedNoRelayWhenEmpty(t *testing.T) {
 type errPunchForTest struct{}
 
 func (errPunchForTest) Error() string { return "punch failed" }
+
+// TestDialRelayStaggersRelays:第一台在错峰间隔内配上时,不去连第二台(#15 第 4 条)。
+func TestDialRelayStaggersRelays(t *testing.T) {
+	first := startFakeRelay(t, true)
+	second := startFakeRelay(t, true)
+	nonce := [relayNonceLen]byte{7}
+	first.joinAsPeer(t, nonce)
+	second.joinAsPeer(t, nonce)
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := DialRelay(ctx, Config{}, []netip.AddrPort{first.addr(), second.addr()}, nonce)
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer conn.Close()
+	if conn.PeerAddr.String() != first.addr().String() {
+		t.Fatalf("PeerAddr=%s want %s", conn.PeerAddr, first.addr())
+	}
+	time.Sleep(relayStagger + 200*time.Millisecond)
+	// 第二台只收到对端(节点)那一个 join,客户端没去。
+	if got := second.joins.Load(); got != 1 {
+		t.Fatalf("第二台收到 %d 个 join,客户端不应去连它", got)
+	}
+}

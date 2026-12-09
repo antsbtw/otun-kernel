@@ -41,6 +41,9 @@ const (
 	relayHandshakeTimeout = 10 * time.Second
 )
 
+// relayStagger:多台中继时,前一台这么久还没配上才加连下一台(#15 第 4 条)。变量,单测可改。
+var relayStagger = time.Second
+
 // encodeRelayJoin 组装 RelayJoin 首包。
 func encodeRelayJoin(nonce [relayNonceLen]byte) []byte {
 	out := make([]byte, relayJoinLen)
@@ -67,10 +70,12 @@ func isRelayJoinAck(payload []byte, nonce [relayNonceLen]byte) bool {
 // （underlay.FromPunch → QUIC/TLS）照常 WriteTo(peer) / ReadFrom，字节由中继
 // 转发到私宅节点。上层无从得知、也不需要知道这条连接是中继来的。
 //
-// 🔴 多台中继**并发竞速**，不是顺序重试（与 racePunch 同形）。顺序重试有个隐蔽
-// 缺陷：第一台不可达时要死等 relayHandshakeTimeout，把整个 ctx 预算耗光，
-// 后面的中继根本没机会试 —— 多候选形同虚设（单测 FallsThroughToSecondRelay 抓到）。
-// 并发下总耗时 = 最快的一台，且任一台可用即成功。
+// 🔴 多台中继**错峰**试(service-quality #15 第 4 条,2026-12-09):先连第一台,
+// relayStagger 内没配上、或它先失败了,再加连下一台;已经在等的不撤,谁先配上用谁。
+// 原先是全部并发:每个 nonce 都在每台中继上配一次,输的那几台只剩单向包、
+// 60 秒后空闲回收(后端数据:jp-03 5,980 次配对里 5,585 次如此)。
+// 也不是纯顺序重试:第一台不可达时死等 relayHandshakeTimeout 会把 ctx 预算耗光,
+// 后面的中继没机会试(单测 FallsThroughToSecondRelay 抓到过)。
 //
 // 🔴 语义与 racePunch 对齐：出错时**自己关掉全部 socket**，成功时只把赢家交给
 // 调用方、其余关掉。
@@ -92,30 +97,57 @@ func DialRelay(
 		err  error
 	}
 	out := make(chan outcome, len(relayAddresses))
-	for _, relayAddr := range relayAddresses {
+	started := 0
+	startNext := func() {
+		relayAddr := relayAddresses[started]
+		started++
 		go func() {
 			conn, err := dialRelayOne(raceCtx, cfg, relayAddr, nonce)
 			out <- outcome{addr: relayAddr, conn: conn, err: err}
 		}()
 	}
+	startNext()
 
+	stagger := time.NewTimer(relayStagger)
+	defer stagger.Stop()
 	var (
 		winner *PunchedConn
 		errs   []error
 	)
-	for pending := len(relayAddresses); pending > 0; pending-- {
-		result := <-out
-		switch {
-		case result.err != nil:
-			errs = append(errs, E.Cause(result.err, result.addr.String()))
-		case winner == nil:
-			winner = result.conn
-			// 赢家已定，取消其余（它们的 socket 由各自的 dialRelayOne 关掉）。
-			raceCancel()
-		default:
-			// 并发下可能有第二台也配对成功 —— 必须关掉，否则泄漏一只 socket
-			// 和中继上的一条会话。
-			_ = result.conn.Close()
+	for finished := 0; finished < started; {
+		var staggerC <-chan time.Time
+		if winner == nil && started < len(relayAddresses) {
+			staggerC = stagger.C
+		}
+		select {
+		case <-staggerC:
+			startNext()
+			stagger.Reset(relayStagger)
+		case result := <-out:
+			finished++
+			switch {
+			case result.err != nil:
+				errs = append(errs, E.Cause(result.err, result.addr.String()))
+				// 这一台失败了:不必等错峰间隔,马上试下一台。
+				if winner == nil && started < len(relayAddresses) {
+					startNext()
+					if !stagger.Stop() {
+						select {
+						case <-stagger.C:
+						default:
+						}
+					}
+					stagger.Reset(relayStagger)
+				}
+			case winner == nil:
+				winner = result.conn
+				// 赢家已定，取消其余（它们的 socket 由各自的 dialRelayOne 关掉）。
+				raceCancel()
+			default:
+				// 已在等的另一台也配对成功 —— 必须关掉，否则泄漏一只 socket
+				// 和中继上的一条会话。
+				_ = result.conn.Close()
+			}
 		}
 	}
 	if winner != nil {

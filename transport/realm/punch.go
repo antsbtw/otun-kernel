@@ -159,9 +159,10 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 		return nil, err
 	}
 	control.SetLogger(cfg.Logger)
-	// 会合面鉴权冷却 / 503 退避期内 /connect 必然直接失败（connect_guard.go）：
-	// 先问一句，省掉开 socket 和 STUN。错误包装与下方 Connect 失败一致。
-	if err := control.ConnectCooldown(realmID); err != nil {
+	// 会合面鉴权冷却期内 /connect 必然直接失败（connect_guard.go）：先问一句，
+	// 省掉开 socket 和 STUN。错误包装与下方 Connect 失败一致。503 不在这里拦：
+	// 由 pacedConnect 排队、退避（connect_pacer.go）。
+	if err := control.AuthCooldown(); err != nil {
 		trace.Fail(FailStageRendezvous, err)
 		return nil, E.Cause(err, "realm connect")
 	}
@@ -197,7 +198,7 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 		return nil, E.Cause(err, "generate punch metadata")
 	}
 
-	response, err := control.Connect(ctx, realmID, localAddresses, metadata)
+	response, err := pacedConnect(ctx, control.ConnectWithoutRateLimitGate, cfg.ServerURL, realmID, localAddresses, metadata, trace)
 	if err != nil {
 		closeSurviving()
 		// ★ 鉴权 404（该账号没被分配到这个节点）在这里被归成 rendezvous，
@@ -326,7 +327,7 @@ func dialRelayOnly(ctx context.Context, cfg Config, realmID string, trace *Trace
 	localAddresses := []netip.AddrPort{localAddr.AddrPort()}
 	_ = placeholderConn.Close()
 
-	response, err := control.Connect(ctx, realmID, localAddresses, metadata)
+	response, err := pacedConnect(ctx, control.ConnectWithoutRateLimitGate, cfg.ServerURL, realmID, localAddresses, metadata, trace)
 	if err != nil {
 		trace.Fail(FailStageRendezvous, err)
 		return nil, E.Cause(err, "realm connect")

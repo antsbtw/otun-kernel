@@ -131,6 +131,11 @@ type Trace struct {
 	AttemptKind string `json:"attempt_kind,omitempty"`
 	Outbound    string `json:"outbound,omitempty"`
 
+	// RendezvousRequests:本次建连实际发出的 /connect 次数(含 503 后的重试);
+	// RendezvousRateLimited:其中会合面回 503 的次数。见 connect_pacer.go。
+	RendezvousRequests    int `json:"rendezvous_requests,omitempty"`
+	RendezvousRateLimited int `json:"rendezvous_rate_limited,omitempty"`
+
 	start      time.Time
 	stageStart time.Time
 }
@@ -302,6 +307,19 @@ func (t *Trace) SetOutbound(tag string) {
 	t.access.Lock()
 	defer t.access.Unlock()
 	t.Outbound = tag
+}
+
+// RendezvousRequested 记一次发出的 /connect;rateLimited = 会合面回了 503。
+func (t *Trace) RendezvousRequested(rateLimited bool) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.RendezvousRequests++
+	if rateLimited {
+		t.RendezvousRateLimited++
+	}
 }
 
 // HandshakeDone 记录 QUIC 握手完成（阶段 [6]）。

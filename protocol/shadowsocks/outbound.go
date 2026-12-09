@@ -153,6 +153,10 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (h *Outbound) InterfaceUpdated() {
+	if h.realm != nil {
+		// 换网后重新试打洞(#15 第 1 条)。
+		h.realm.preference.Reset()
+	}
 	if h.multiplexDialer != nil {
 		h.multiplexDialer.Reset()
 	}

@@ -31,8 +31,8 @@ import (
 	"context"
 	"net"
 
-	"github.com/sagernet/sing-box/transport/realm"
 	"github.com/antsbtw/otun-s/underlay"
+	"github.com/sagernet/sing-box/transport/realm"
 
 	"github.com/sagernet/sing-box/transport/trojan"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -60,6 +60,10 @@ type Options struct {
 	// Trace 探针注入的埋点。非 nil 时用它（探针入口回填结构化结果）；nil 时
 	// 保持 env 驱动的 realm.Session（生产未开埋点即无 trace，零影响）。
 	Trace *realm.Trace
+
+	// RelayPreference 是出站的打洞连败计数(#15 第 1 条,见 transport/realm/relay_preference.go)。
+	// nil = 不启用,行为与原先一样。
+	RelayPreference *realm.RelayPreference
 }
 
 // Conn is a Trojan-over-realm client bound to one punched hole + WrapStream.
@@ -81,21 +85,21 @@ func Dial(ctx context.Context, opts Options) (*Conn, error) {
 		return nil, E.New("trojan-over-realm: password is required")
 	}
 	// 埋点：未开启时 trace 为 nil，以下所有 trace 调用都是 no-op（生产路径零影响）。
-	trace := realm.SessionOr(opts.Trace, opts.RealmID, "trojan")
-	punched, err := realm.PunchTracedWithMode(ctx, opts.Realm, opts.RealmID, trace, opts.Mode)
+	punched, trace, handshakeDone, err := realm.PunchPreferring(ctx, opts.Realm, opts.RealmID, "trojan", opts.Trace, opts.Mode, opts.RelayPreference)
 	if err != nil {
-		// 阶段归类已在 PunchTraced 内部完成，这里只负责输出。
-		realm.Emit(opts.Realm.Logger, trace)
+		// 阶段归类在 PunchTraced 内部完成，埋点已由 PunchPreferring 输出。
 		return nil, E.Cause(err, "punch")
 	}
 	// M4: reliable stream over the hole. Trojan runs directly over it (no inner TLS).
 	wrap, err := underlay.WrapStreamFromPunch(ctx, underlay.FromPunch(punched), opts.WrapTLS)
 	if err != nil {
 		_ = punched.Close()
+		handshakeDone(err)
 		realm.FailAndEmit(opts.Realm.Logger, trace, realm.FailStageHandshake, err)
 		return nil, E.Cause(err, "wrap stream")
 	}
 	// ★ Trojan 无内层握手（密码随首个请求发出）：wrap 建立即隧道建立。
+	handshakeDone(nil)
 	realm.HandshakeDoneAndEmit(opts.Realm.Logger, trace)
 	return &Conn{wrap: wrap, key: trojan.Key(opts.Password)}, nil
 }

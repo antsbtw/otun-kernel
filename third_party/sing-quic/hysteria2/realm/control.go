@@ -182,7 +182,17 @@ func (c *ControlClient) Heartbeat(ctx context.Context, realmID string, sessionTo
 // Connect 发 /connect。401/403 上报 + 按 token 冷却、503 退避都在 guardedConnect 里，
 // 见 connect_guard.go；出站 tag 从 ctx 取（ContextWithOutboundTag）。
 func (c *ControlClient) Connect(ctx context.Context, realmID string, addresses []netip.AddrPort, metadata PunchMetadata) (*ConnectResponse, error) {
-	return c.guardedConnect(ctx, realmID, func() (*ConnectResponse, error) {
+	return c.guardedConnect(ctx, realmID, true, func() (*ConnectResponse, error) {
+		return c.connect(ctx, realmID, addresses, metadata)
+	})
+}
+
+// ConnectWithoutRateLimitGate 与 Connect 相同，只是不套 503 退避：退避期内照样发，
+// 收到 503 也不记退避期，原样返回错误，由调用方排队、退避（kernel
+// transport/realm/connect_pacer.go，五协议 + TUIC 用）。401/403 冷却与上报照旧。
+// hy2 仍走 Connect，行为不变。
+func (c *ControlClient) ConnectWithoutRateLimitGate(ctx context.Context, realmID string, addresses []netip.AddrPort, metadata PunchMetadata) (*ConnectResponse, error) {
+	return c.guardedConnect(ctx, realmID, false, func() (*ConnectResponse, error) {
 		return c.connect(ctx, realmID, addresses, metadata)
 	})
 }

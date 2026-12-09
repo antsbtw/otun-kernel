@@ -137,9 +137,10 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 func (h *Outbound) InterfaceUpdated() {
 	if h.realm != nil {
-		// Stateless dialer: each live connection owns its own punched hole and is
-		// torn down independently. The next DialContext punches fresh, so there is
-		// nothing to reset here.
+		// Each live connection owns its own punched hole and is torn down
+		// independently. Only the punch-failure streak is reset: a new network
+		// may punch fine (#15 item 1).
+		h.realm.preference.Reset()
 		return
 	}
 	if h.transport != nil {

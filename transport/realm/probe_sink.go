@@ -141,6 +141,12 @@ type Summary struct {
 	// Outbound 是发起建连的出站 tag。主备出口、周期测速各自也会建连、各出一条摘要,
 	// App 只收当前在用出口的(共用约定 v0.3 C1)。
 	Outbound string `json:"outbound,omitempty"`
+
+	// ── 2026-12-09 新增(service-quality #15、Apple 需求单 K4)──
+	// 本次建连发出的 /connect 次数(含 503 后的重试),其中被 503 的次数。
+	// 没走到 /connect(如鉴权冷却期内)不出字段。hy2 的摘要不带这两个字段。
+	RendezvousRequests    int `json:"rendezvous_requests,omitempty"`
+	RendezvousRateLimited int `json:"rendezvous_rate_limited,omitempty"`
 }
 
 // Summary.Path 的取值。PathDirect 给标准面(不走 realm)的质量事件用。
@@ -174,6 +180,9 @@ func (t *Trace) summarize() Summary {
 		HandshakeMs:       t.Stages.HandshakeMs,
 		AttemptKind:       t.AttemptKind,
 		Outbound:          t.Outbound,
+
+		RendezvousRequests:    t.RendezvousRequests,
+		RendezvousRateLimited: t.RendezvousRateLimited,
 	}
 
 	summary.Path, summary.PathFamily = t.pathLocked()

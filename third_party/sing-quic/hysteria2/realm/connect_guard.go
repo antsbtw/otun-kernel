@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -188,9 +189,30 @@ func (c *ControlClient) ConnectCooldown(realmID string) error {
 	return nil
 }
 
+// AuthCooldown 只看 token 鉴权冷却（401/403），不看 503 退避。给自己处理 503 的调用方
+// （ConnectWithoutRateLimitGate）在 STUN 之前先问一句用。
+func (c *ControlClient) AuthCooldown() error {
+	now := nowFunc()
+	guard.Lock()
+	defer guard.Unlock()
+	if gate := guard.tokens[tokenKey(c.token)]; gate != nil && gate.rejectErr != nil && now.Before(gate.rejectUntil) {
+		return gate.rejectErr
+	}
+	return nil
+}
+
+// IsRateLimited 报告 err 是否是会合面 503（限流）。
+func IsRateLimited(err error) bool {
+	statusErr := findStatusError(err)
+	return statusErr != nil && statusErr.StatusCode == 503
+}
+
 // guardedConnect 包住一次真正的 /connect 请求 do()。do 返回的 error 会原样作为
 // Connect 的返回值；冷却期内返回的是**上次的同一个错误对象**，不包装、不改措辞。
-func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do func() (*ConnectResponse, error)) (*ConnectResponse, error) {
+//
+// rateGate=false 时不看、也不记 503 退避（调用方自己排队、退避，见 kernel
+// transport/realm/connect_pacer.go）；401/403 冷却和上报照旧。
+func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, rateGate bool, do func() (*ConnectResponse, error)) (*ConnectResponse, error) {
 	key := tokenKey(c.token)
 	rlKey := rateLimitKey(c.serverURL, realmID)
 	// myProbe 是本次调用建的探路通道（非 nil = 本次是探路者）。完成时只关它自己，
@@ -211,7 +233,7 @@ func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do f
 			guard.Unlock()
 			return nil, err
 		}
-		if rl := guard.rateLimit[rlKey]; rl != nil && rl.err != nil && now.Before(rl.until) {
+		if rl := guard.rateLimit[rlKey]; rateGate && rl != nil && rl.err != nil && now.Before(rl.until) {
 			err := rl.err
 			guard.Unlock()
 			return nil, err
@@ -240,6 +262,7 @@ func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do f
 	if err != nil {
 		statusErr = findStatusError(err)
 	}
+	countConnect(OutboundTagFromContext(ctx), realmID, statusErr != nil && statusErr.StatusCode == 503)
 	var report bool
 	now := nowFunc()
 	guard.Lock()
@@ -252,7 +275,9 @@ func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do f
 	switch {
 	case err == nil:
 		gate.admitted = true
-		delete(guard.rateLimit, rlKey)
+		if rateGate {
+			delete(guard.rateLimit, rlKey)
+		}
 	case statusErr != nil && isAuthRejectStatus(statusErr.StatusCode):
 		gate.admitted = false
 		// 并发在途的请求可能同时收到 401/403：只有开启冷却的那一次上报。
@@ -261,6 +286,8 @@ func (c *ControlClient) guardedConnect(ctx context.Context, realmID string, do f
 			gate.rejectUntil = now.Add(AuthRejectCooldown)
 			report = true
 		}
+	case statusErr != nil && statusErr.StatusCode == 503 && !rateGate:
+		gate.admitted = true
 	case statusErr != nil && statusErr.StatusCode == 503:
 		gate.admitted = true
 		rl := guard.rateLimit[rlKey]
@@ -390,4 +417,60 @@ func ResetConnectGuard() {
 // SetLogger 设置 K2 日志行的输出口；nil = 不打日志（回调照常）。
 func (c *ControlClient) SetLogger(l logger.Logger) {
 	c.logger = l
+}
+
+// ---- /connect 计数（Apple 需求单 K4 / service-quality #15）----
+//
+// 按出站 tag + realm_id 累计：真正发出的 /connect 次数、其中会合面回 503 的次数。
+// 从进程启动起只增不减；ResetConnectGuard 不清它。冷却期内没发出去的请求不算。
+// hy2 与五协议都经 guardedConnect，所以两边都计。
+
+// ConnectStat 是一个出站的 /connect 计数。JSON 名就是对外契约，只增不改。
+type ConnectStat struct {
+	OutboundTag           string `json:"outbound_tag"`
+	RealmID               string `json:"realm_id"`
+	RendezvousRequests    int64  `json:"rendezvous_requests"`
+	RendezvousRateLimited int64  `json:"rendezvous_rate_limited"`
+}
+
+type connectStatKey struct {
+	tag     string
+	realmID string
+}
+
+var connectStats = struct {
+	sync.Mutex
+	byKey map[connectStatKey]*ConnectStat
+}{byKey: make(map[connectStatKey]*ConnectStat)}
+
+func countConnect(tag, realmID string, rateLimited bool) {
+	connectStats.Lock()
+	defer connectStats.Unlock()
+	key := connectStatKey{tag: tag, realmID: realmID}
+	stat := connectStats.byKey[key]
+	if stat == nil {
+		stat = &ConnectStat{OutboundTag: tag, RealmID: realmID}
+		connectStats.byKey[key] = stat
+	}
+	stat.RendezvousRequests++
+	if rateLimited {
+		stat.RendezvousRateLimited++
+	}
+}
+
+// ConnectStats 返回各出站计数的快照，按 outbound_tag、realm_id 排序。
+func ConnectStats() []ConnectStat {
+	connectStats.Lock()
+	out := make([]ConnectStat, 0, len(connectStats.byKey))
+	for _, stat := range connectStats.byKey {
+		out = append(out, *stat)
+	}
+	connectStats.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OutboundTag != out[j].OutboundTag {
+			return out[i].OutboundTag < out[j].OutboundTag
+		}
+		return out[i].RealmID < out[j].RealmID
+	})
+	return out
 }

@@ -19,8 +19,8 @@ import (
 	"context"
 	"net"
 
-	"github.com/sagernet/sing-box/transport/realm"
 	"github.com/antsbtw/otun-s/underlay"
+	"github.com/sagernet/sing-box/transport/realm"
 
 	"github.com/sagernet/sing-vmess"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -56,6 +56,10 @@ type Options struct {
 
 	// Trace 探针注入的埋点。非 nil 时用它；nil 时保持 env 驱动的 realm.Session。
 	Trace *realm.Trace
+
+	// RelayPreference 是出站的打洞连败计数(#15 第 1 条,见 transport/realm/relay_preference.go)。
+	// nil = 不启用,行为与原先一样。
+	RelayPreference *realm.RelayPreference
 }
 
 // Client is a VMess overlay bound to one punched+wrapped hole. Build with Dial.
@@ -80,17 +84,16 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		security = "auto"
 	}
 	// 埋点：未开启时 trace 为 nil，以下所有 trace 调用都是 no-op（生产路径零影响）。
-	trace := realm.SessionOr(opts.Trace, opts.RealmID, "vmess")
-	punched, err := realm.PunchTracedWithMode(ctx, opts.Realm, opts.RealmID, trace, opts.Mode)
+	punched, trace, handshakeDone, err := realm.PunchPreferring(ctx, opts.Realm, opts.RealmID, "vmess", opts.Trace, opts.Mode, opts.RelayPreference)
 	if err != nil {
-		// 阶段归类已在 PunchTraced 内部完成，这里只负责输出。
-		realm.Emit(opts.Realm.Logger, trace)
+		// 阶段归类在 PunchTraced 内部完成，埋点已由 PunchPreferring 输出。
 		return nil, E.Cause(err, "punch")
 	}
 	// M4: reliable stream over the hole.
 	wrap, err := underlay.WrapStreamFromPunch(ctx, underlay.FromPunch(punched), opts.WrapTLS)
 	if err != nil {
 		_ = punched.Close()
+		handshakeDone(err)
 		realm.FailAndEmit(opts.Realm.Logger, trace, realm.FailStageHandshake, err)
 		return nil, E.Cause(err, "wrap stream")
 	}
@@ -101,6 +104,7 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		return nil, E.Cause(err, "create vmess client")
 	}
 	// ★ VMess 无独立握手（认证随首个请求发出）：wrap 建立即隧道建立。
+	handshakeDone(nil)
 	realm.HandshakeDoneAndEmit(opts.Realm.Logger, trace)
 	return &Client{inner: inner, wrap: wrap}, nil
 }
