@@ -345,7 +345,7 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := c.authenticateAndWrap(ctx, packetConn, c.serverAddr)
+	conn, err := c.authenticateAndWrap(ctx, packetConn, c.serverAddr, c.quicConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -576,10 +576,17 @@ func (c *Client) realmHandshake(ctx context.Context, rawConn net.PacketConn, pee
 	} else if c.salamanderPassword != "" {
 		packetConn = NewSalamanderConn(packetConn, []byte(c.salamanderPassword))
 	}
-	conn, err := c.authenticateAndWrap(ctx, packetConn, peerAddr)
+	// 握手诊断(issue #16 KR1,见 realm_handshake_trace.go):一次握手一行汇总。
+	trace := newHandshakeTrace()
+	conn, err := c.authenticateAndWrap(ctx, trace.wrap(packetConn), peerAddr, trace.quicConfig(c.quicConfig))
+	trace.stop()
 	if err != nil {
+		c.realmWarn("realm: handshake trace path=", family, " peer=", peerAddr, " result=fail(", err, ") ", trace.summary())
 		obs.Failed("handshake", err)
 		return nil, err
+	}
+	if c.logger != nil {
+		c.logger.Debug("realm: handshake trace path=", family, " peer=", peerAddr, " result=ok ", trace.summary())
 	}
 	obs.HandshakeDone()
 	conn.family = family
@@ -783,9 +790,9 @@ func (c *Client) realmRacePunch(
 	return nil, realm.PunchResult{}, E.Cause(E.Errors(errs...), "realm punch")
 }
 
-func (c *Client) authenticateAndWrap(ctx context.Context, packetConn net.PacketConn, peerAddr M.Socksaddr) (*clientQUICConnection, error) {
+func (c *Client) authenticateAndWrap(ctx context.Context, packetConn net.PacketConn, peerAddr M.Socksaddr, quicConfig *quic.Config) (*clientQUICConnection, error) {
 	var quicConn *quic.Conn
-	http3Transport, err := qtls.CreateTransport(packetConn, &quicConn, peerAddr, c.tlsConfig, c.quicConfig)
+	http3Transport, err := qtls.CreateTransport(packetConn, &quicConn, peerAddr, c.tlsConfig, quicConfig)
 	if err != nil {
 		packetConn.Close()
 		return nil, err
