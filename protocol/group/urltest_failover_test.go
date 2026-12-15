@@ -290,3 +290,62 @@ func TestHealthGroupProbesOnlyCurrentNodeAndDrivesFailover(t *testing.T) {
 		t.Fatalf("health check after switch should succeed via backup: result=%v backupDials=%d", result, backup.dials.Load())
 	}
 }
+
+// service-quality #26 R2 验收形态：Basic 主备组四个成员 primary → primary-tcp → backup → backup-tcp，
+// 只由 App 健康检查（外层 urltest）驱动。东京 UDP、TCP 全不通，新加坡只丢 UDP：
+// 应按顺序逐个判死，每个成员都真测过（不跳过），最后落在 backup-tcp，且只用 6 次失败的健康检查。
+func TestFailoverFourMembersProtocolFallbackOrder(t *testing.T) {
+	primary := &fakeOutbound{tag: "primary"}        // 东京 hy2
+	primaryTCP := &fakeOutbound{tag: "primary-tcp"} // 东京 vless-reality
+	backup := &fakeOutbound{tag: "backup"}          // 新加坡 hy2
+	backupTCP := &fakeOutbound{tag: "backup-tcp"}   // 新加坡 vless-reality
+	members := []adapter.Outbound{primary, primaryTCP, backup, backupTCP}
+	for _, m := range members {
+		m.(*fakeOutbound).up.Store(true)
+	}
+	failover := newFailoverGroup(t, 2, members...)
+	failover.performUpdateCheck()
+	proxy := &URLTest{
+		Adapter: outbound.NewAdapter(C.TypeURLTest, "proxy", []string{N.NetworkTCP, N.NetworkUDP}, []string{"primary", "primary-tcp", "backup", "backup-tcp"}),
+		group:   failover,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	health, err := NewURLTestGroup(ctx, &fakeOutboundManager{outbounds: append(append([]adapter.Outbound{}, members...), proxy)},
+		log.NewNOPFactory().Logger(), []adapter.Outbound{proxy}, "http://probe.test/generate_204", 0, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	health.CheckOutbounds(true)
+	for _, m := range members[1:] {
+		if n := m.(*fakeOutbound).dials.Load(); n != 0 {
+			t.Fatalf("healthy primary: %s probed %d times, want 0", m.Tag(), n)
+		}
+	}
+
+	primary.up.Store(false)
+	primaryTCP.up.Store(false)
+	backup.up.Store(false)
+
+	want := []string{"primary", "primary-tcp", "primary-tcp", "backup", "backup", "backup-tcp"}
+	for i, w := range want {
+		health.CheckOutbounds(true)
+		if got := selectedTag(failover); got != w {
+			t.Fatalf("after %d failed health checks: got %s, want %s", i+1, got, w)
+		}
+	}
+	// primary 健康时测过 1 次，之后每个坏成员都恰好测了 2 次才被换掉。
+	for m, want := range map[*fakeOutbound]int32{primary: 3, primaryTCP: 2, backup: 2, backupTCP: 0} {
+		if n := m.dials.Load(); n != want {
+			t.Fatalf("%s probed %d times while failing over, want %d", m.tag, n, want)
+		}
+	}
+	result, _ := health.urlTest(ctx, true)
+	if _, ok := result["proxy"]; !ok {
+		t.Fatalf("health check should pass via backup-tcp, got %v", result)
+	}
+	if got := selectedTag(failover); got != "backup-tcp" {
+		t.Fatalf("should stay on backup-tcp, got %s", got)
+	}
+}
