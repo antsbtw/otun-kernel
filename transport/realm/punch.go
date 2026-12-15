@@ -179,6 +179,26 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 		trace.Fail(FailStageSTUN, err)
 		return nil, err // discoverFamilies closed all sockets on error
 	}
+	// 打不通的地址(::、0.0.0.0、回环、链路本地)不报给节点(service-quality #27 R2)。
+	// 一个都不剩:不打洞,能走中继就直接走中继;只许打洞(探针)时归 candidate。
+	if usable := filterCandidates(localAddresses, stunOnLoopback(cfg.STUNServers)); len(usable) < len(localAddresses) {
+		if cfg.Logger != nil {
+			cfg.Logger.Debug("realm: dropped unusable candidates ", localAddresses, ", kept ", usable)
+		}
+		localAddresses = usable
+		if len(localAddresses) == 0 {
+			for _, f := range surviving {
+				_ = f.conn.Close()
+			}
+			err := E.New("realm: no usable punch candidate")
+			if mode == ModePunchOnly {
+				trace.Fail(FailStageCandidate, err)
+				return nil, err
+			}
+			trace.SetPunchSkipped(PunchSkippedNoCandidate)
+			return dialRelayOnly(ctx, cfg, realmID, trace)
+		}
+	}
 	// serversUsed 只记配置里的 STUN 列表，不记「实际哪台回了包」——
 	// 🔴 那个映射(transactionID→server)在 squic.Discover 内部且不导出，
 	// kernel 侧拿不到。宁可少记一个字段，也不编造一个看着精确的假值。
@@ -310,27 +330,42 @@ func dialRelayOnly(ctx context.Context, cfg Config, realmID string, trace *Trace
 		trace.Fail(FailStageRendezvous, err)
 		return nil, E.Cause(err, "generate punch metadata")
 	}
-	// 会合面 /connect 硬性要求至少一个客户端地址（wire 层校验，与 relay 下发无关，
-	// 实测 400 bad_request）。relay-only 不打洞、不做 STUN，没有反射地址可填 ——
-	// 于是开一只【经 binder 绑定的】本地 UDP socket，用它的本地地址占位过校验。
+	// 不打洞就不报地址(service-quality #27,见 relay_only_addresses.go):先发空地址,
+	// 节点收到空地址就不打洞、不空等。老会合面硬性要求至少一个地址(400 bad_request),
+	// 这时退回旧做法:开一只【经 binder 绑定的】本地 UDP socket,用它的本地地址占位过校验。
 	//  - 走 cfg.Dialer（= netbind）保证真机上这只 socket 也绑到目标网络（蜂窝），
 	//    与中继 socket 的绑定行为一致；
-	//  - 节点侧会收到这个地址去尝试打洞，但 relay-only 场景下打洞不会成功也不影响
-	//    中继对接（中继按 nonce 配对，与地址无关）—— 占位地址无害。
+	//  - 节点会拿这个地址去打洞、空等 10 秒，但不影响中继对接（中继按 nonce 配对）。
 	// 用完即关：它只为拿一个本地地址，中继另开自己的 socket（DialRelay）。
-	placeholderConn, err := listenPacket(ctx, cfg, M.SocksaddrFrom(netip.IPv4Unspecified(), 0))
-	if err != nil {
-		trace.Fail(FailStageSTUN, err)
-		return nil, E.Cause(err, "relay-only: open local socket for address")
+	var response *squic.ConnectResponse
+	if !serverNeedsPlaceholder(cfg.ServerURL) {
+		response, err = pacedConnect(ctx, control.ConnectWithoutRateLimitGate, cfg.ServerURL, realmID, []netip.AddrPort{}, metadata, trace)
+		if err != nil && rejectsEmptyAddresses(err) {
+			rememberNeedsPlaceholder(cfg.ServerURL)
+			if cfg.Logger != nil {
+				cfg.Logger.Debug("realm relay-only: rendezvous requires an address, falling back to placeholder: ", err)
+			}
+			response = nil
+		} else if err != nil {
+			trace.Fail(FailStageRendezvous, err)
+			return nil, E.Cause(err, "realm connect")
+		}
 	}
-	localAddr := placeholderConn.LocalAddr().(*net.UDPAddr)
-	localAddresses := []netip.AddrPort{localAddr.AddrPort()}
-	_ = placeholderConn.Close()
+	if response == nil {
+		placeholderConn, err := listenPacket(ctx, cfg, M.SocksaddrFrom(netip.IPv4Unspecified(), 0))
+		if err != nil {
+			trace.Fail(FailStageSTUN, err)
+			return nil, E.Cause(err, "relay-only: open local socket for address")
+		}
+		localAddr := placeholderConn.LocalAddr().(*net.UDPAddr)
+		localAddresses := []netip.AddrPort{localAddr.AddrPort()}
+		_ = placeholderConn.Close()
 
-	response, err := pacedConnect(ctx, control.ConnectWithoutRateLimitGate, cfg.ServerURL, realmID, localAddresses, metadata, trace)
-	if err != nil {
-		trace.Fail(FailStageRendezvous, err)
-		return nil, E.Cause(err, "realm connect")
+		response, err = pacedConnect(ctx, control.ConnectWithoutRateLimitGate, cfg.ServerURL, realmID, localAddresses, metadata, trace)
+		if err != nil {
+			trace.Fail(FailStageRendezvous, err)
+			return nil, E.Cause(err, "realm connect")
+		}
 	}
 	trace.RendezvousDone(response.Addresses)
 	trace.NonceNegotiated(response.PunchMetadata)

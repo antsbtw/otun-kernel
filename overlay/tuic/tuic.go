@@ -114,6 +114,9 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		if trace == nil {
 			trace = realm.NewTrace(realmID, "tuic")
 		}
+		if punchMode == realm.ModeRelayOnly {
+			trace.SetPunchSkipped(realm.PunchSkippedRelayPreferred)
+		}
 		punched, err := realm.PunchTracedWithMode(ctx, cfg, realmID, trace, punchMode)
 		// 打洞结束即输出:隧道是否可用由 prober 经真实往返判定,内核不自报 ok。
 		realm.Emit(cfg.Logger, emitted)

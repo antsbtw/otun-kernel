@@ -145,6 +145,7 @@ func PunchPreferring(
 
 	if pref.preferRelay() {
 		emitted, local := sessionWithLocal(realmID, protocol)
+		local.SetPunchSkipped(PunchSkippedRelayPreferred)
 		punched, err = PunchTracedWithMode(ctx, cfg, realmID, local, ModeRelayOnly)
 		if err == nil {
 			return punched, emitted, noop, nil

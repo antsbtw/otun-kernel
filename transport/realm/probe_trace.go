@@ -121,6 +121,10 @@ type Trace struct {
 	RelayAddr     string `json:"relay_addr,omitempty"`
 	RelayErrorMsg string `json:"relay_error_msg,omitempty"`
 
+	// PunchSkipped:这次没打洞、直接走中继的原因(service-quality #27)。
+	// relay_preferred = 连败后的中继偏好期;no_candidate = 没有能报给节点的地址。打了洞为空。
+	PunchSkipped string `json:"punch_skipped,omitempty"`
+
 	Stages Stages      `json:"stages"`
 	Punch  PunchDetail `json:"punch_detail"`
 
@@ -344,6 +348,22 @@ func (t *Trace) HandshakeDone() {
 // （relay_used=true 即最终连上）。两个口径不能互相覆盖。
 // relayAddr 取字符串而非 M.Socksaddr：本文件刻意不 import sing 的 metadata
 // （见文件头 D3-B 的 import 环约束），埋点存的本就是字符串。
+// punch_skipped 的取值。
+const (
+	PunchSkippedRelayPreferred = "relay_preferred"
+	PunchSkippedNoCandidate    = "no_candidate"
+)
+
+// SetPunchSkipped 记下这次为什么没打洞(见 PunchSkipped)。
+func (t *Trace) SetPunchSkipped(reason string) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.PunchSkipped = reason
+}
+
 func (t *Trace) RelayEstablished(relayAddr string) {
 	if t == nil {
 		return
@@ -407,6 +427,7 @@ func (t *Trace) MarshalJSON() ([]byte, error) {
 		RelayUsed         bool        `json:"relay_used,omitempty"`
 		RelayAddr         string      `json:"relay_addr,omitempty"`
 		RelayErrorMsg     string      `json:"relay_error_msg,omitempty"`
+		PunchSkipped      string      `json:"punch_skipped,omitempty"`
 		Stages            Stages      `json:"stages"`
 		Punch             PunchDetail `json:"punch_detail"`
 		Family            string      `json:"family,omitempty"`
@@ -424,6 +445,7 @@ func (t *Trace) MarshalJSON() ([]byte, error) {
 		RelayUsed:         t.RelayUsed,
 		RelayAddr:         t.RelayAddr,
 		RelayErrorMsg:     t.RelayErrorMsg,
+		PunchSkipped:      t.PunchSkipped,
 		Stages:            t.Stages,
 		Punch:             t.Punch,
 		Family:            t.Family,
