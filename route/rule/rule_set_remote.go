@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
 	"github.com/sagernet/sing/service/pause"
 
 	"go4.org/netipx"
@@ -96,8 +99,14 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 			}
 		}
 	}
-	if s.lastUpdated.IsZero() {
-		err = s.fetch(ctx, true)
+	if s.lastUpdated.IsZero() && s.loadSeed() {
+		// Seeded from the app bundle: start immediately with it; lastUpdated
+		// stays zero so PostStart's loopUpdate refreshes from the URL right away.
+	} else if s.lastUpdated.IsZero() {
+		// Bound the blocking first fetch: without a cache this runs inside
+		// kernel start, and on a slow/blocked direct path it held start for
+		// 34s+ (service-quality tvOS 2026-12-16). On timeout we degrade below.
+		err = s.fetchInitial(ctx)
 		if err != nil {
 			// DEGRADE, don't brick: a failed initial fetch (no cache yet, e.g.
 			// fresh install + the rule-set host unreachable) must NOT fail kernel
@@ -113,6 +122,35 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	}
 	s.updateTicker = time.NewTicker(s.updateInterval)
 	return nil
+}
+
+// initialFetchTimeout caps the blocking initial download when there is
+// neither a cache entry nor a seed file.
+var initialFetchTimeout = 5 * time.Second
+
+func (s *RemoteRuleSet) fetchInitial(ctx context.Context) error {
+	fetchCtx, cancel := context.WithTimeout(ctx, initialFetchTimeout)
+	defer cancel()
+	return s.fetch(fetchCtx, true)
+}
+
+// loadSeed loads <basePath>/rule-set-seed/<tag>.srs if the app shipped one.
+// Binary format only; any read/parse failure falls back to the network path.
+func (s *RemoteRuleSet) loadSeed() bool {
+	if s.options.Format != C.RuleSetFormatBinary {
+		return false
+	}
+	seedPath := filemanager.BasePath(s.ctx, filepath.Join("rule-set-seed", s.options.Tag+".srs"))
+	content, err := os.ReadFile(seedPath)
+	if err != nil {
+		return false
+	}
+	if err = s.loadBytes(content); err != nil {
+		s.logger.Warn(E.Cause(err, "load seed rule-set ", s.options.Tag))
+		return false
+	}
+	s.logger.Info("rule-set ", s.options.Tag, " started from seed, refreshing in background")
+	return true
 }
 
 func (s *RemoteRuleSet) PostStart() error {
