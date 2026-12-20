@@ -174,3 +174,26 @@ func TestTracePunchSkippedInJSON(t *testing.T) {
 		t.Fatalf("punch_skipped should be omitted when punching: %s", plain)
 	}
 }
+
+// service-quality #35:双栈锥形 NAT(两族各一个反射地址)不能当成对称 NAT 去和中继竞速。
+func TestShouldRaceRelayPerFamily(t *testing.T) {
+	relay := []netip.AddrPort{netip.MustParseAddrPort("198.51.100.1:3000")}
+	fam := func(ipv4 bool, responses int, addrs ...string) *familyConn {
+		f := &familyConn{ipv4: ipv4, stunResponses: responses}
+		for _, a := range addrs {
+			f.localAddresses = append(f.localAddresses, netip.MustParseAddrPort(a))
+		}
+		return f
+	}
+	dualStackCone := []*familyConn{fam(true, 2, "203.0.113.7:40001"), fam(false, 2, "[2001:db8::7]:51234")}
+	if shouldRaceRelay(ModeNormal, relay, dualStackCone) {
+		t.Fatal("dual-stack cone NAT must not race the relay")
+	}
+	symmetricV4 := []*familyConn{fam(true, 2, "203.0.113.7:40001", "203.0.113.7:40002"), fam(false, 2, "[2001:db8::7]:51234")}
+	if !shouldRaceRelay(ModeNormal, relay, symmetricV4) {
+		t.Fatal("symmetric v4 NAT should race the relay")
+	}
+	if shouldRaceRelay(ModeNormal, nil, symmetricV4) || shouldRaceRelay(ModePunchOnly, relay, symmetricV4) {
+		t.Fatal("no relay / punch-only must not race")
+	}
+}

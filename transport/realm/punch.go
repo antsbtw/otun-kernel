@@ -236,7 +236,9 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 	// 中继**并发竞速**，不再先烧满 10s 打洞超时才回退。判据 guessNATType 用的是本地
 	// STUN 反射地址（localAddresses）——多个映射端口不一致 = 对称 NAT，打洞大概率失败。
 	// 其余情况（cone/unknown NAT、无中继、探针 mode）恒走下方原路径，逐字节不变。
-	if mode == ModeNormal && len(response.Relay) > 0 && guessNATType(localAddresses) == NATTypeSymmetric {
+	// 🔴 判对称 NAT 必须按地址族(natGuess),不能拿 v4、v6 的反射地址并在一起比:双栈设备两族地址
+	// 必然不同,会被误判成对称 NAT,每条连接都和中继竞速、中继先赢就放弃打洞(service-quality #35)。
+	if shouldRaceRelay(mode, response.Relay, surviving) {
 		conn, viaRelay, raceErr := racePunchAndRelay(ctx, cfg, surviving, response.Addresses, response.Relay, response.PunchMetadata)
 		if raceErr != nil {
 			// 两路都失败：归 punch（对称 NAT 下打洞失败是真实卡点），与原路径口径一致。
@@ -398,7 +400,13 @@ type familyConn struct {
 	stunResponses int
 }
 
-// natGuess 按地址族推断 NAT 类型,只用于摘要的 nat_type(见 Trace.SetNATTypeGuess)。
+// shouldRaceRelay:打洞与中继并发竞速(relay_race.go)的门槛——正常模式、会合面下发了中继、
+// 且按地址族判断确实是对称 NAT。锥形 NAT(含双栈)恒走「先打洞、失败再回退中继」。
+func shouldRaceRelay(mode PunchMode, relay []netip.AddrPort, families []*familyConn) bool {
+	return mode == ModeNormal && len(relay) > 0 && natGuess(families) == string(NATTypeSymmetric)
+}
+
+// natGuess 按地址族推断 NAT 类型:摘要的 nat_type(见 Trace.SetNATTypeGuess)和竞速门槛共用。
 func natGuess(families []*familyConn) string {
 	results := make([]squic.STUNFamilyResult, 0, len(families))
 	for _, f := range families {
