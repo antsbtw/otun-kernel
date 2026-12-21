@@ -197,3 +197,23 @@ func TestShouldRaceRelayPerFamily(t *testing.T) {
 		t.Fatal("no relay / punch-only must not race")
 	}
 }
+
+// 后端 12-15:punch_skipped 要进 Summary(App 只镜像 Summary),和 punch_nonce 同一条。
+func TestSummaryCarriesPunchSkipped(t *testing.T) {
+	trace := NewTrace("egress-x", "trojan")
+	trace.SetPunchSkipped(PunchSkippedNoCandidate)
+	trace.access.Lock()
+	summary := trace.summarize()
+	trace.access.Unlock()
+	out, _ := json.Marshal(summary)
+	if !strings.Contains(string(out), `"punch_skipped":"no_candidate"`) {
+		t.Fatalf("summary missing punch_skipped: %s", out)
+	}
+	plain := NewTrace("egress-x", "trojan")
+	plain.access.Lock()
+	out, _ = json.Marshal(plain.summarize())
+	plain.access.Unlock()
+	if strings.Contains(string(out), "punch_skipped") {
+		t.Fatalf("punch_skipped should be omitted when punching: %s", out)
+	}
+}

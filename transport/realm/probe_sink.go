@@ -147,6 +147,11 @@ type Summary struct {
 	// 没走到 /connect(如鉴权冷却期内)不出字段。hy2 的摘要不带这两个字段。
 	RendezvousRequests    int `json:"rendezvous_requests,omitempty"`
 	RendezvousRateLimited int `json:"rendezvous_rate_limited,omitempty"`
+
+	// ── 2026-12-20 新增(service-quality #27,后端 12-15 答复第 3 条)──
+	// PunchSkipped:这次没打洞、直接走中继的原因,relay_preferred / no_candidate;打了洞不出字段。
+	// 和 punch_nonce 同一条摘要,App 按 {nonce: 原因} 放在 punch_nonces 旁边上报。
+	PunchSkipped string `json:"punch_skipped,omitempty"`
 }
 
 // Summary.Path 的取值。PathDirect 给标准面(不走 realm)的质量事件用。
@@ -183,6 +188,7 @@ func (t *Trace) summarize() Summary {
 
 		RendezvousRequests:    t.RendezvousRequests,
 		RendezvousRateLimited: t.RendezvousRateLimited,
+		PunchSkipped:          t.PunchSkipped,
 	}
 
 	summary.Path, summary.PathFamily = t.pathLocked()
