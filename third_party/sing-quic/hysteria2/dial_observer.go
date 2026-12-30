@@ -77,3 +77,10 @@ func (o dialObserver) Finish() {
 		o.inner.Finish()
 	}
 }
+
+// observeRelayFallback:观测器实现了 realm.RelayFallbackObserver 时,告诉它这次为什么走中继。
+func observeRelayFallback(o dialObserver, reason string, prevNonce *realm.PunchMetadata) {
+	if fallbackObserver, ok := o.inner.(realm.RelayFallbackObserver); ok && fallbackObserver != nil {
+		fallbackObserver.RelayFallback(reason, prevNonce)
+	}
+}

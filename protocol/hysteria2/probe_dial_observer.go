@@ -43,6 +43,18 @@ func (o *probeDialObserver) NATTypeGuessed(guess string) {
 	o.trace.SetNATTypeGuess(guess)
 }
 
+// RelayFallback:这次为什么走中继(KR3);偏好期跳过打洞时同时记 punch_skipped=relay_preferred,
+// 与 TCP 系口径一致(#27)。prevNonce 非 nil = 上一次建连握手失败后换新 nonce 回退。
+func (o *probeDialObserver) RelayFallback(reason string, prevNonce *squic.PunchMetadata) {
+	o.trace.SetRelayFallback(reason)
+	if reason == squic.RelayFallbackPreferRelay {
+		o.trace.SetPunchSkipped(realmtrace.PunchSkippedRelayPreferred)
+	}
+	if prevNonce != nil {
+		o.trace.SetPrevNonce(*prevNonce)
+	}
+}
+
 func (o *probeDialObserver) STUNDiscovered(localAddresses []netip.AddrPort) {
 	o.trace.STUNDone(localAddresses, o.stunServers)
 }
@@ -84,8 +96,9 @@ func (o *probeDialObserver) Finish() {
 }
 
 var (
-	_ squic.DialObserver        = (*probeDialObserver)(nil)
-	_ squic.AttemptKindObserver = (*probeDialObserver)(nil)
+	_ squic.DialObserver          = (*probeDialObserver)(nil)
+	_ squic.AttemptKindObserver   = (*probeDialObserver)(nil)
+	_ squic.RelayFallbackObserver = (*probeDialObserver)(nil)
 )
 
 // attachProbeDialObserver 给 realmOptions 挂上「每次建连新建一个 Trace」的观测器工厂。

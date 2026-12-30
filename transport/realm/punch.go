@@ -196,6 +196,7 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 				return nil, err
 			}
 			trace.SetPunchSkipped(PunchSkippedNoCandidate)
+			trace.SetRelayFallback(RelayFallbackNoCandidate)
 			return dialRelayOnly(ctx, cfg, realmID, trace)
 		}
 	}
@@ -239,6 +240,7 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 	// 🔴 判对称 NAT 必须按地址族(natGuess),不能拿 v4、v6 的反射地址并在一起比:双栈设备两族地址
 	// 必然不同,会被误判成对称 NAT,每条连接都和中继竞速、中继先赢就放弃打洞(service-quality #35)。
 	if shouldRaceRelay(mode, response.Relay, surviving) {
+		trace.SetRelayFallback(RelayFallbackRace)
 		conn, viaRelay, raceErr := racePunchAndRelay(ctx, cfg, surviving, response.Addresses, response.Relay, response.PunchMetadata)
 		if raceErr != nil {
 			// 两路都失败：归 punch（对称 NAT 下打洞失败是真实卡点），与原路径口径一致。
@@ -286,6 +288,7 @@ func PunchTracedWithMode(ctx context.Context, cfg Config, realmID string, trace 
 			return nil, err // 打洞失败原文原样返回，与无中继老会合面路径一致
 		}
 		if len(response.Relay) > 0 {
+			trace.SetRelayFallback(RelayFallbackPunchFailed)
 			// racePunch 已关闭全部 socket；DialRelay 自己开新 socket、自己在
 			// 失败时关掉 —— 两条路径的 socket 所有权互不重叠，不存在重复关闭。
 			relayConn, relayErr := DialRelay(ctx, cfg, response.Relay, response.PunchMetadata.Nonce)

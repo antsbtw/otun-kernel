@@ -1,6 +1,7 @@
 package hysteria2
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -72,5 +73,61 @@ func TestRelayFallbackDirectSuccessResets(t *testing.T) {
 	s.handshakeFailed(now)
 	if s.backoff != relayPreferBackoff {
 		t.Fatalf("backoff after reset = %v, want %v", s.backoff, relayPreferBackoff)
+	}
+}
+
+// KR2:中继上握手失败 → 这台中继避开 relayAvoidDuration、立刻进中继偏好期;不动直连连败数。
+func TestRelayHandshakeFailedAvoidsRelayAndPrefersRelay(t *testing.T) {
+	var s relayFallbackState
+	now := time.Now()
+	a := netip.MustParseAddrPort("192.0.2.1:3478")
+	b := netip.MustParseAddrPort("192.0.2.2:3478")
+	relays := []netip.AddrPort{a, b}
+
+	s.relayHandshakeFailed(now, a)
+	if failures, prefer := s.preferRelay(now); !prefer || failures != 0 {
+		t.Fatalf("preferRelay = (%d, %v), want (0, true)", failures, prefer)
+	}
+	if usable := s.usableRelays(now, relays); len(usable) != 1 || usable[0] != b {
+		t.Fatalf("usable = %v, want [%v]", usable, b)
+	}
+	s.relayHandshakeFailed(now, b)
+	if usable := s.usableRelays(now, relays); usable != nil {
+		t.Fatalf("usable = %v, want nil when every relay failed", usable)
+	}
+	// 到期后重新可用。
+	if usable := s.usableRelays(now.Add(relayAvoidDuration), relays); len(usable) != 2 {
+		t.Fatalf("usable after expiry = %v, want both", usable)
+	}
+	if _, prefer := s.preferRelay(now.Add(relayPreferBackoff)); prefer {
+		t.Fatal("still preferring relay after the backoff expired")
+	}
+}
+
+// 中继失败不缩短已有的偏好期,也不让它翻倍(翻倍只由直连连败驱动)。
+func TestRelayHandshakeFailedKeepsLongerBackoff(t *testing.T) {
+	var s relayFallbackState
+	now := time.Now()
+	s.handshakeFailed(now)
+	s.handshakeFailed(now)
+	s.handshakeFailed(now) // backoff 2 min
+	until := s.until
+	s.relayHandshakeFailed(now, netip.MustParseAddrPort("192.0.2.1:3478"))
+	if s.until.Before(until) {
+		t.Fatalf("until moved back from %v to %v", until, s.until)
+	}
+	if s.backoff != 2*relayPreferBackoff {
+		t.Fatalf("backoff = %v, want %v", s.backoff, 2*relayPreferBackoff)
+	}
+}
+
+func TestRelaySucceededClearsMark(t *testing.T) {
+	var s relayFallbackState
+	now := time.Now()
+	a := netip.MustParseAddrPort("192.0.2.1:3478")
+	s.relayHandshakeFailed(now, a)
+	s.relaySucceeded(a)
+	if usable := s.usableRelays(now, []netip.AddrPort{a}); len(usable) != 1 {
+		t.Fatalf("usable = %v, want [%v]", usable, a)
 	}
 }

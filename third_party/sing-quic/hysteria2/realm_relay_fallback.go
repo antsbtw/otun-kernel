@@ -1,6 +1,7 @@
 package hysteria2
 
 import (
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -23,10 +24,20 @@ import (
 //
 // 🔴 只有**直连**验证通过才清零。中继握手成功不清零：否则每次中继连接断了重拨
 // 都要先在直连上白等 15s 握手超时，正是要消除的那段不通。
+//
+// ★ 中继上握手也失败(service-quality #16 KR2,2026-12-29):
+//  4. 这台中继记一笔,relayAvoidDuration 内的中继尝试先用别的中继(会合面每次下发两台);
+//     下发的中继都失败过时才回到全部列表。
+//  5. 立刻进入中继偏好期:下一次拨号不再回去打洞(原来要白等打洞 + 15s 握手超时,
+//     一个会话在「打洞 → 握手超时 → 中继 → 握手超时」之间循环 3–5 轮)。
+//     偏好期内下发的中继全都失败过,才回去打洞,给直连一次机会。
+//  6. 打洞成功、握手失败后要回退中继,但下发的中继全都失败过:不再花 15s 去中继上重复失败,
+//     直接把错误交给上层(App / urltest 换出口或协议)。
 const (
 	relayPreferThreshold  = 2
 	relayPreferBackoff    = time.Minute
 	relayPreferMaxBackoff = 10 * time.Minute
+	relayAvoidDuration    = 10 * time.Minute
 )
 
 type relayFallbackState struct {
@@ -34,6 +45,60 @@ type relayFallbackState struct {
 	failures int
 	backoff  time.Duration
 	until    time.Time
+	// badRelays:中继上握手失败过的中继 → 到期时间。
+	badRelays map[netip.AddrPort]time.Time
+}
+
+// relayHandshakeFailed 记一次中继上的握手失败:这台中继先避开,并进入(或延续)中继偏好期。
+// 不动 failures:那是直连的连败数,决定偏好期翻倍;中继失败只保证下一次不回去打洞。
+func (s *relayFallbackState) relayHandshakeFailed(now time.Time, relay netip.AddrPort) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.badRelays == nil {
+		s.badRelays = make(map[netip.AddrPort]time.Time)
+	}
+	s.badRelays[relay] = now.Add(relayAvoidDuration)
+	if s.backoff == 0 {
+		s.backoff = relayPreferBackoff
+	}
+	if until := now.Add(s.backoff); s.until.Before(until) {
+		s.until = until
+	}
+}
+
+// relaySucceeded:经这台中继握手成功,不再避开它。
+func (s *relayFallbackState) relaySucceeded(relay netip.AddrPort) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	delete(s.badRelays, relay)
+}
+
+// usableRelays 从会合面下发的中继里去掉近期握手失败过的。
+// 全都失败过时返回 nil(由调用方决定是照旧全试、改打洞还是直接报错)。
+func (s *relayFallbackState) usableRelays(now time.Time, relays []netip.AddrPort) []netip.AddrPort {
+	s.access.Lock()
+	defer s.access.Unlock()
+	usable := make([]netip.AddrPort, 0, len(relays))
+	for _, relay := range relays {
+		if until, bad := s.badRelays[relay]; bad {
+			if now.Before(until) {
+				continue
+			}
+			delete(s.badRelays, relay)
+		}
+		usable = append(usable, relay)
+	}
+	if len(usable) == 0 {
+		return nil
+	}
+	return usable
+}
+
+// resetRelays:换网后中继的好坏要重新判断。
+func (s *relayFallbackState) resetRelays() {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.badRelays = nil
 }
 
 // handshakeFailed 记一次直连失败（握手失败或验证失败），返回当前连续失败次数。

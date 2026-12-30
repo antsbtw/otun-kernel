@@ -56,3 +56,19 @@ type AttemptKindObserver interface {
 type NATTypeObserver interface {
 	NATTypeGuessed(guess string)
 }
+
+// 回退中继的原因(service-quality #16 KR3,摘要字段 relay_fallback)。
+const (
+	// RelayFallbackPunchFailed:打洞失败,同一次建连里改走中继。
+	RelayFallbackPunchFailed = "punch_failed"
+	// RelayFallbackHandshakeFailed:打洞成功但握手失败,换新 nonce 重新会合、改走中继。
+	RelayFallbackHandshakeFailed = "handshake_failed"
+	// RelayFallbackPreferRelay:处在中继偏好期,没打洞直接走中继。
+	RelayFallbackPreferRelay = "prefer_relay"
+)
+
+// RelayFallbackObserver 是 DialObserver 的可选扩展:这次建连要走中继时告诉观测器原因;
+// 因为上一次建连握手失败而回退时,prevNonce 是上一次的 nonce(用来接成 nonce 链),否则为 nil。
+type RelayFallbackObserver interface {
+	RelayFallback(reason string, prevNonce *PunchMetadata)
+}

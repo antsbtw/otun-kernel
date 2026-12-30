@@ -152,6 +152,22 @@ type Summary struct {
 	// PunchSkipped:这次没打洞、直接走中继的原因,relay_preferred / no_candidate;打了洞不出字段。
 	// 和 punch_nonce 同一条摘要,App 按 {nonce: 原因} 放在 punch_nonces 旁边上报。
 	PunchSkipped string `json:"punch_skipped,omitempty"`
+
+	// ── 2026-12-29 新增(service-quality #16 KR3)──
+	// FinalFailStage / FinalErrorCode:最后卡在哪(fail_stage 是第一个卡点)。比 fail_stage 多一个值
+	// relay(打洞失败后中继报到也失败)。最终建成时不出字段。App 拼会话失败码请用它(v0.7 建议)。
+	FinalFailStage FailStage `json:"final_fail_stage,omitempty"`
+	FinalErrorCode string    `json:"final_error_code,omitempty"`
+	// RelayFallback:为什么走(或试了)中继:punch_failed / handshake_failed / prefer_relay /
+	// no_candidate / race;没碰中继不出字段。
+	RelayFallback string `json:"relay_fallback,omitempty"`
+	// PrevNonce:打洞成功、握手失败后换新 nonce 回退中继时,上一次建连的 punch_nonce。
+	// 后端按 prev_nonce → punch_nonce 接成 nonce 链。
+	PrevNonce string `json:"prev_nonce,omitempty"`
+	// HandshakeResult / HandshakePath:握手结果 ok / fail,以及在哪条路上握手(v4 / v6 / relay)。
+	// 没走到握手不出字段;耗时见 handshake_ms。
+	HandshakeResult string `json:"handshake_result,omitempty"`
+	HandshakePath   string `json:"handshake_path,omitempty"`
 }
 
 // Summary.Path 的取值。PathDirect 给标准面(不走 realm)的质量事件用。
@@ -189,9 +205,23 @@ func (t *Trace) summarize() Summary {
 		RendezvousRequests:    t.RendezvousRequests,
 		RendezvousRateLimited: t.RendezvousRateLimited,
 		PunchSkipped:          t.PunchSkipped,
+
+		FinalFailStage: t.FinalFailStage,
+		FinalErrorCode: t.FinalErrorCode,
+		RelayFallback:  t.RelayFallback,
+		PrevNonce:      t.PrevNonce,
 	}
 
 	summary.Path, summary.PathFamily = t.pathLocked()
+
+	switch {
+	case t.TunnelEstablished:
+		summary.HandshakeResult = "ok"
+		summary.HandshakePath = t.Family
+	case t.FinalFailStage == FailStageHandshake && t.Family != "":
+		summary.HandshakeResult = "fail"
+		summary.HandshakePath = t.Family
+	}
 
 	// NATTypeUnknown 不外送：契约定「空 = 未判定」，见字段注释。
 	if t.Punch.NATTypeGuess != NATTypeUnknown {

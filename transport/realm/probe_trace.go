@@ -47,6 +47,20 @@ const (
 	FailStagePunch      FailStage = "punch"
 	FailStageHandshake  FailStage = "handshake"
 	FailStageFirstByte  FailStage = "first_byte"
+	// FailStageRelay 只出现在 final_fail_stage:打洞失败后中继报到也失败(KR3)。
+	// fail_stage 的六值不变。
+	FailStageRelay FailStage = "relay"
+)
+
+// relay_fallback 的取值(KR3):这次建连为什么走(或试了)中继。hy2 的三个值与
+// sing-quic realm.RelayFallback* 同名。
+const (
+	RelayFallbackPunchFailed     = "punch_failed"
+	RelayFallbackHandshakeFailed = "handshake_failed"
+	RelayFallbackPreferRelay     = "prefer_relay"
+	RelayFallbackNoCandidate     = "no_candidate"
+	// RelayFallbackRace:对称 NAT 下打洞与中继竞速(transport/realm relay_race.go)。
+	RelayFallbackRace = "race"
 )
 
 // NATTypeGuess 由多个 STUN 反射地址是否一致推断，仅为线索非结论。
@@ -120,6 +134,17 @@ type Trace struct {
 	RelayUsed     bool   `json:"relay_used,omitempty"`
 	RelayAddr     string `json:"relay_addr,omitempty"`
 	RelayErrorMsg string `json:"relay_error_msg,omitempty"`
+
+	// ── service-quality #16 KR3(2026-12-29)──
+	// FinalFailStage / FinalErrorCode:这次建连**最后**卡在哪。FailStage 记第一个卡点
+	// (打洞成功率要用它),回退中继后又失败时,真正的死因看这两个(例:fail_stage=punch,
+	// final_fail_stage=handshake = 打洞失败、中继上握手也失败)。最终建成时为空。
+	FinalFailStage FailStage `json:"final_fail_stage,omitempty"`
+	FinalErrorCode string    `json:"final_error_code,omitempty"`
+	// RelayFallback:这次为什么走(或试了)中继,取值见 RelayFallback*;没碰中继为空。
+	RelayFallback string `json:"relay_fallback,omitempty"`
+	// PrevNonce:因上一次建连握手失败而换新 nonce 回退时,上一次的 nonce(hex),接成 nonce 链。
+	PrevNonce string `json:"prev_nonce,omitempty"`
 
 	// PunchSkipped:这次没打洞、直接走中继的原因(service-quality #27)。
 	// relay_preferred = 连败后的中继偏好期;no_candidate = 没有能报给节点的地址。打了洞为空。
@@ -284,7 +309,8 @@ func (t *Trace) PathInfo() (path string, family string) {
 // TunnelEstablished 恒为 false,但打洞 / 中继落定后隧道就是走这条路。
 // 卡在握手(含 hy2 中继上握手失败)时不算,那条路没通。调用方持有 t.access。
 func (t *Trace) pathLocked() (string, string) {
-	if t.Family == "" || t.FailStage == FailStageHandshake {
+	// 打洞失败、中继接上后握手又失败:fail_stage 是 punch,要看 final_fail_stage(KR3)。
+	if t.Family == "" || t.FailStage == FailStageHandshake || t.FinalFailStage == FailStageHandshake {
 		return "", ""
 	}
 	if t.RelayUsed {
@@ -338,6 +364,8 @@ func (t *Trace) HandshakeDone() {
 	defer t.access.Unlock()
 	t.stageDone(&t.Stages.HandshakeMs)
 	t.TunnelEstablished = true
+	t.FinalFailStage = ""
+	t.FinalErrorCode = ""
 	t.Stages.TotalMs = msSince(t.start)
 }
 
@@ -373,6 +401,9 @@ func (t *Trace) RelayEstablished(relayAddr string) {
 	t.RelayUsed = true
 	t.RelayAddr = relayAddr
 	t.Family = "relay"
+	// 中继接上了:打洞那次失败不再是最终结果(之后握手失败会重新记)。
+	t.FinalFailStage = ""
+	t.FinalErrorCode = ""
 	t.Stages.TotalMs = msSince(t.start)
 }
 
@@ -387,6 +418,35 @@ func (t *Trace) RelayFailed(err error) {
 	if err != nil {
 		t.RelayErrorMsg = err.Error()
 	}
+	// 最终死因是中继报到失败(KR3);fail_stage 仍是打洞卡点。
+	t.FinalFailStage = FailStageRelay
+	t.FinalErrorCode = ""
+	if err != nil {
+		t.FinalErrorCode = classifyError(err)
+	}
+}
+
+// SetRelayFallback 记这次为什么走中继(见 RelayFallback)。先记的生效:
+// 竞速 / 偏好期这类「起因」比后面的细节更能说明问题。
+func (t *Trace) SetRelayFallback(reason string) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	if t.RelayFallback == "" {
+		t.RelayFallback = reason
+	}
+}
+
+// SetPrevNonce 记上一次建连的 nonce(见 PrevNonce)。
+func (t *Trace) SetPrevNonce(metadata squic.PunchMetadata) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.PrevNonce = hex.EncodeToString(metadata.Nonce[:])
 }
 
 // Fail 记录失败阶段与原因。首次记录生效，避免上层包装错误覆盖真实卡点。
@@ -396,6 +456,11 @@ func (t *Trace) Fail(stage FailStage, err error) {
 	}
 	t.access.Lock()
 	defer t.access.Unlock()
+	t.FinalFailStage = stage
+	t.FinalErrorCode = ""
+	if err != nil {
+		t.FinalErrorCode = classifyError(err)
+	}
 	if t.FailStage != "" {
 		return
 	}
@@ -427,6 +492,10 @@ func (t *Trace) MarshalJSON() ([]byte, error) {
 		RelayUsed         bool        `json:"relay_used,omitempty"`
 		RelayAddr         string      `json:"relay_addr,omitempty"`
 		RelayErrorMsg     string      `json:"relay_error_msg,omitempty"`
+		FinalFailStage    FailStage   `json:"final_fail_stage,omitempty"`
+		FinalErrorCode    string      `json:"final_error_code,omitempty"`
+		RelayFallback     string      `json:"relay_fallback,omitempty"`
+		PrevNonce         string      `json:"prev_nonce,omitempty"`
 		PunchSkipped      string      `json:"punch_skipped,omitempty"`
 		Stages            Stages      `json:"stages"`
 		Punch             PunchDetail `json:"punch_detail"`
@@ -445,6 +514,10 @@ func (t *Trace) MarshalJSON() ([]byte, error) {
 		RelayUsed:         t.RelayUsed,
 		RelayAddr:         t.RelayAddr,
 		RelayErrorMsg:     t.RelayErrorMsg,
+		FinalFailStage:    t.FinalFailStage,
+		FinalErrorCode:    t.FinalErrorCode,
+		RelayFallback:     t.RelayFallback,
+		PrevNonce:         t.PrevNonce,
 		PunchSkipped:      t.PunchSkipped,
 		Stages:            t.Stages,
 		Punch:             t.Punch,

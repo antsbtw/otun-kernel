@@ -380,6 +380,8 @@ func (c *Client) offerNewRealm(ctx context.Context) (*clientQUICConnection, erro
 	}
 	relayConn, relayErr := c.offerNewRealmRelay(ctx, fallback)
 	if relayErr != nil {
+		// 回退的中继建连也失败:下一次拨号进中继偏好期、换中继(KR2,见 realm_relay_fallback.go),
+		// 这次把原错误交给上层,让 App / urltest 尽快换出口或协议。
 		c.realmWarn("realm: relay fallback after handshake failure failed: ", relayErr)
 		// 与打洞失败的回退同一约束：回退失败返回原错误，原文不改。
 		return nil, err
@@ -391,6 +393,8 @@ func (c *Client) offerNewRealm(ctx context.Context) (*clientQUICConnection, erro
 type realmRelayFallback struct {
 	localAddresses []netip.AddrPort
 	natGuess       string
+	// prevNonce:打洞成功、握手失败的那次建连的 nonce,回退记录里用来接成 nonce 链(KR3)。
+	prevNonce realm.PunchMetadata
 }
 
 // offerNewRealmPunch 打洞并握手。allowRelay=false 只试直连（走中继期间的后台
@@ -442,14 +446,17 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 	}
 	obs.RendezvousDone(response.Addresses, response.PunchMetadata)
 	if failures, prefer := c.relayFallback.preferRelay(time.Now()); allowRelay && prefer {
-		if len(response.Relay) > 0 {
+		if relays := c.relayFallback.usableRelays(time.Now(), response.Relay); len(relays) > 0 {
 			c.realmWarn("realm: ", failures, " consecutive handshake failures, using relay without punching")
+			observeRelayFallback(obs, realm.RelayFallbackPreferRelay, nil)
 			// 打洞 socket 先留着：中继报到失败时还能接着打洞，不至于在中继坏掉时一直卡在偏好期里。
-			conn, joined, relayErr := c.realmDialRelay(ctx, response, obs)
+			conn, joined, relayErr := c.realmDialRelay(ctx, response, relays, obs)
 			if joined {
 				closeSurviving()
 				return conn, nil, relayErr
 			}
+		} else if len(response.Relay) > 0 {
+			c.realmWarn("realm: relay preferred but every relay failed a handshake recently, punching anyway")
 		} else {
 			c.realmWarn("realm: ", failures, " consecutive handshake failures but relay list is empty, punching anyway")
 		}
@@ -477,7 +484,13 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 			c.realmWarn("realm: punch failed and relay list is empty, not falling back to relay")
 			return nil, nil, err
 		}
-		conn, joined, relayErr := c.realmDialRelay(ctx, response, obs)
+		// 打洞不通时中继是唯一的路:下发的中继都失败过也照旧全试,只是有好的先用好的。
+		relays := c.relayFallback.usableRelays(time.Now(), response.Relay)
+		if len(relays) == 0 {
+			relays = response.Relay
+		}
+		observeRelayFallback(obs, realm.RelayFallbackPunchFailed, nil)
+		conn, joined, relayErr := c.realmDialRelay(ctx, response, relays, obs)
 		if !joined {
 			return nil, nil, err
 		}
@@ -507,8 +520,13 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 			c.realmWarn("realm: relay list is empty, not falling back to relay")
 			return nil, nil, err
 		}
+		if len(c.relayFallback.usableRelays(time.Now(), response.Relay)) == 0 {
+			// 直连握手失败、中继最近也都握手失败过:不再花 15s 去中继上重复失败(KR2)。
+			c.realmWarn("realm: every relay failed a handshake recently, not falling back to relay")
+			return nil, nil, err
+		}
 		c.realmWarn("realm: falling back to relay with a fresh rendezvous")
-		return nil, &realmRelayFallback{localAddresses: localAddresses, natGuess: natGuess}, err
+		return nil, &realmRelayFallback{localAddresses: localAddresses, natGuess: natGuess, prevNonce: response.PunchMetadata}, err
 	}
 	// 握手成功不清零失败计数：要等直连验证通过（见 realm_direct_verify.go）。
 	return conn, nil, nil
@@ -519,6 +537,7 @@ func (c *Client) offerNewRealmPunch(ctx context.Context, allowRelay bool) (*clie
 func (c *Client) offerNewRealmRelay(ctx context.Context, fallback *realmRelayFallback) (*clientQUICConnection, error) {
 	obs := c.newDialObserver(realm.AttemptRelayFallback)
 	defer obs.Finish()
+	observeRelayFallback(obs, realm.RelayFallbackHandshakeFailed, &fallback.prevNonce)
 	obs.STUNDiscovered(fallback.localAddresses)
 	obs.NATTypeGuessed(fallback.natGuess)
 	localMetadata, err := realm.GeneratePunchMetadata()
@@ -537,7 +556,13 @@ func (c *Client) offerNewRealmRelay(ctx context.Context, fallback *realmRelayFal
 		obs.Failed("punch", err)
 		return nil, err
 	}
-	conn, joined, err := c.realmDialRelay(ctx, response, obs)
+	relays := c.relayFallback.usableRelays(time.Now(), response.Relay)
+	if len(relays) == 0 {
+		err = E.New("every relay failed a handshake recently")
+		obs.Failed("punch", err)
+		return nil, err
+	}
+	conn, joined, err := c.realmDialRelay(ctx, response, relays, obs)
 	if !joined {
 		obs.Failed("punch", err)
 	}
@@ -546,14 +571,15 @@ func (c *Client) offerNewRealmRelay(ctx context.Context, fallback *realmRelayFal
 
 // realmDialRelay 在新 socket 上向中继报到并握手。joined 报告是否已与节点对接：
 // 未对接时调用方按各自约束处理（打洞失败的回退要返回原打洞错误）。
-func (c *Client) realmDialRelay(ctx context.Context, response *realm.ConnectResponse, obs dialObserver) (*clientQUICConnection, bool, error) {
+// relays 是这次要试的中继(调用方已按 usableRelays 筛过)。
+func (c *Client) realmDialRelay(ctx context.Context, response *realm.ConnectResponse, relays []netip.AddrPort, obs dialObserver) (*clientQUICConnection, bool, error) {
 	// 打洞 socket 已关或仍在给打洞用，中继需要一只新的。
 	relayConn, err := c.dialer.ListenPacket(ctx, M.SocksaddrFrom(netip.IPv4Unspecified(), 0))
 	if err != nil {
 		obs.RelaySettled("", err)
 		return nil, false, err
 	}
-	relayAddr, err := realm.RaceRelayJoin(ctx, relayConn, response.Relay, response.PunchMetadata.Nonce)
+	relayAddr, err := realm.RaceRelayJoin(ctx, relayConn, relays, response.PunchMetadata.Nonce)
 	if err != nil {
 		obs.RelaySettled("", err)
 		_ = relayConn.Close()
@@ -562,8 +588,15 @@ func (c *Client) realmDialRelay(ctx context.Context, response *realm.ConnectResp
 	obs.RelaySettled(relayAddr.String(), nil)
 	c.realmWarn("realm: joined relay ", relayAddr)
 	conn, err := c.realmHandshake(ctx, relayConn, M.SocksaddrFromNetIP(relayAddr), "relay", obs)
-	if err != nil {
+	switch {
+	case err == nil:
+		c.relayFallback.relaySucceeded(relayAddr)
+	case isAuthError(err) || ctx.Err() != nil:
+		// 认证被拒(节点上没有这个用户)或建连被取消,不是这台中继的问题,不记。
 		c.realmWarn("realm: handshake via relay ", relayAddr, " failed: ", err)
+	default:
+		c.relayFallback.relayHandshakeFailed(time.Now(), relayAddr)
+		c.realmWarn("realm: handshake via relay ", relayAddr, " failed, avoiding it for ", relayAvoidDuration, " and not punching on the next dial: ", err)
 	}
 	return conn, true, err
 }
@@ -1096,4 +1129,9 @@ func (c *clientConn) Close() error {
 	}
 	c.Stream.CancelRead(0)
 	return c.Stream.Close()
+}
+
+// ForgetRelayFailures 清掉「中继上握手失败过」的记录(KR2)。换网后中继的好坏要重新判断。
+func (c *Client) ForgetRelayFailures() {
+	c.relayFallback.resetRelays()
 }

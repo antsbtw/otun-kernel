@@ -70,13 +70,14 @@ type delayRelay struct {
 	abB, baB      int
 }
 
-func startDelayRelay(t *testing.T, oneWay time.Duration, forwardJoins bool) *delayRelay {
+// dropUpAfter 要在 serve 启动前设好(之后再写会和 serve 竞争)。
+func startDelayRelay(t *testing.T, oneWay time.Duration, forwardJoins bool, dropUpAfter int) *delayRelay {
 	t.Helper()
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &delayRelay{conn: conn, oneWay: oneWay, forwardJoins: forwardJoins, waiting: map[[16]byte]netip.AddrPort{}, routes: map[netip.AddrPort]netip.AddrPort{}, first: map[netip.AddrPort]bool{}}
+	r := &delayRelay{conn: conn, oneWay: oneWay, forwardJoins: forwardJoins, waiting: map[[16]byte]netip.AddrPort{}, routes: map[netip.AddrPort]netip.AddrPort{}, first: map[netip.AddrPort]bool{}, dropUpAfter: dropUpAfter}
 	go r.serve()
 	t.Cleanup(func() { _ = conn.Close() })
 	return r
@@ -151,6 +152,8 @@ type fullPathCase struct {
 	serverObfs   string
 	timeout      time.Duration
 	wantFail     bool
+	// check:握手结束后检查客户端状态(KR2 中继失败记账)。
+	check func(t *testing.T, client *Client, relays []netip.AddrPort)
 }
 
 type captureLogger struct {
@@ -215,10 +218,7 @@ func runFullPathCase(t *testing.T, tc fullPathCase) string {
 	}
 	t.Cleanup(func() { _ = service.Close() })
 
-	relays := []*delayRelay{startDelayRelay(t, 125*time.Millisecond, forwardJoins), startDelayRelay(t, 125*time.Millisecond, forwardJoins)}
-	for _, r := range relays {
-		r.dropUpAfter = tc.dropUpAfter
-	}
+	relays := []*delayRelay{startDelayRelay(t, 125*time.Millisecond, forwardJoins, tc.dropUpAfter), startDelayRelay(t, 125*time.Millisecond, forwardJoins, tc.dropUpAfter)}
 	relayAddrs := []netip.AddrPort{relays[0].addr(), relays[1].addr()}
 	nonce := [16]byte{0xcf, 0xb3, 0x40, 0xc4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	// 节点:服务端 socket 上持续报到(同 realm.joinRelays)。
@@ -258,7 +258,7 @@ func runFullPathCase(t *testing.T, tc fullPathCase) string {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	conn, joined, err := client.realmDialRelay(ctx, &realm.ConnectResponse{Relay: relayAddrs, PunchMetadata: realm.PunchMetadata{Nonce: nonce}}, dialObserver{})
+	conn, joined, err := client.realmDialRelay(ctx, &realm.ConnectResponse{Relay: relayAddrs, PunchMetadata: realm.PunchMetadata{Nonce: nonce}}, relayAddrs, dialObserver{})
 	elapsed := time.Since(start).Truncate(time.Millisecond)
 	time.Sleep(300 * time.Millisecond)
 	for i, r := range relays {
@@ -271,6 +271,9 @@ func runFullPathCase(t *testing.T, tc fullPathCase) string {
 	}
 	if line == "" {
 		t.Fatalf("no handshake trace line logged")
+	}
+	if tc.check != nil {
+		tc.check(t, client, relayAddrs)
 	}
 	if tc.wantFail {
 		if err == nil {
@@ -317,5 +320,36 @@ func TestRelayHandshakeTrace(t *testing.T) {
 		if !strings.Contains(line, "recv{}") || strings.Contains(line, "sock tx=4/") {
 			t.Errorf("unexpected trace: %s", line)
 		}
+	})
+}
+
+// TestRelayHandshakeFailureAvoidsRelay:中继上握手失败后(KR2),这台中继被避开、进入中继偏好期;
+// 握手成功时两台都可用、不进偏好期。
+func TestRelayHandshakeFailureAvoidsRelay(t *testing.T) {
+	t.Run("fail", func(t *testing.T) {
+		runFullPathCase(t, fullPathCase{serverObfs: "other", timeout: 2 * time.Second, wantFail: true,
+			check: func(t *testing.T, client *Client, relays []netip.AddrPort) {
+				if usable := client.relayFallback.usableRelays(time.Now(), relays); len(usable) != 1 {
+					t.Errorf("usable relays after a relay handshake failure = %v, want exactly the other one", usable)
+				}
+				if _, prefer := client.relayFallback.preferRelay(time.Now()); !prefer {
+					t.Error("not preferring relay after a relay handshake failure; the next dial would punch again")
+				}
+				client.ForgetRelayFailures()
+				if usable := client.relayFallback.usableRelays(time.Now(), relays); len(usable) != 2 {
+					t.Errorf("usable relays after ForgetRelayFailures = %v, want both", usable)
+				}
+			}})
+	})
+	t.Run("ok", func(t *testing.T) {
+		runFullPathCase(t, fullPathCase{
+			check: func(t *testing.T, client *Client, relays []netip.AddrPort) {
+				if usable := client.relayFallback.usableRelays(time.Now(), relays); len(usable) != 2 {
+					t.Errorf("usable relays after a relay handshake success = %v, want both", usable)
+				}
+				if _, prefer := client.relayFallback.preferRelay(time.Now()); prefer {
+					t.Error("preferring relay after a successful relay handshake")
+				}
+			}})
 	})
 }

@@ -115,3 +115,53 @@ func TestDialObserverRendezvousFailure(t *testing.T) {
 		t.Fatalf("unexpected summaries: %+v", got)
 	}
 }
+
+// KR3:换新 nonce 回退中继的建连带 relay_fallback=handshake_failed 和上一次的 nonce;
+// 中继上握手也失败时 final_fail_stage=handshake。
+func TestDialObserverRelayFallbackHandshakeFailed(t *testing.T) {
+	summaries := captureSummaries(t)
+	opts := newTestOptions()
+	prev, prevHex := testMetadata()
+	var next squic.PunchMetadata
+	next.Nonce[0] = 0x11
+
+	obs := opts.NewDialObserver()
+	obs.(squic.AttemptKindObserver).AttemptKind(squic.AttemptRelayFallback)
+	obs.(squic.RelayFallbackObserver).RelayFallback(squic.RelayFallbackHandshakeFailed, &prev)
+	obs.RendezvousDone(nil, next)
+	obs.RelaySettled("192.0.2.9:3478", nil)
+	obs.Failed("handshake", errors.New("timeout: handshake did not complete in time"))
+	obs.Finish()
+
+	got := summaries()
+	if len(got) != 1 {
+		t.Fatalf("got %d summaries, want 1", len(got))
+	}
+	s := got[0]
+	if s.RelayFallback != squic.RelayFallbackHandshakeFailed || s.PrevNonce != prevHex {
+		t.Errorf("relay_fallback=%q prev_nonce=%q, want handshake_failed / %s", s.RelayFallback, s.PrevNonce, prevHex)
+	}
+	if s.PrevNonce == s.Nonce {
+		t.Error("prev_nonce equals punch_nonce")
+	}
+	if s.FinalFailStage != realmtrace.FailStageHandshake || s.HandshakeResult != "fail" || s.HandshakePath != "relay" {
+		t.Errorf("final=%q handshake=%q via %q", s.FinalFailStage, s.HandshakeResult, s.HandshakePath)
+	}
+}
+
+// 中继偏好期:relay_fallback=prefer_relay,同时 punch_skipped=relay_preferred(与 TCP 系一致)。
+func TestDialObserverRelayFallbackPreferRelay(t *testing.T) {
+	summaries := captureSummaries(t)
+	obs := newTestOptions().NewDialObserver()
+	obs.(squic.RelayFallbackObserver).RelayFallback(squic.RelayFallbackPreferRelay, nil)
+	obs.RelaySettled("192.0.2.9:3478", nil)
+	obs.HandshakeDone()
+	obs.Finish()
+	s := summaries()[0]
+	if s.RelayFallback != squic.RelayFallbackPreferRelay || s.PunchSkipped != realmtrace.PunchSkippedRelayPreferred {
+		t.Errorf("relay_fallback=%q punch_skipped=%q", s.RelayFallback, s.PunchSkipped)
+	}
+	if s.PrevNonce != "" {
+		t.Errorf("prev_nonce = %q, want empty", s.PrevNonce)
+	}
+}

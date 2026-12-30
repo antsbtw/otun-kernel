@@ -213,6 +213,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (h *Outbound) InterfaceUpdated() {
+	h.client.ForgetRelayFailures()
 	h.client.ResetConnection(E.New("network changed"))
 }
 
