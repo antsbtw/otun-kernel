@@ -2,9 +2,12 @@ package trojan_test
 
 import (
 	"context"
+	realmtrace "github.com/sagernet/sing-box/transport/realm"
 	"io"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,6 +66,21 @@ func TestTrojanRealmOutboundEndToEnd(t *testing.T) {
 	t.Cleanup(func() { _ = node.Close() })
 	realmtest.WaitRegistered(t, engine, realmID, 8*time.Second)
 
+	// first_response(service-quality #60):App 注册了摘要和事件出口时才统计。
+	realmtrace.SetSummarySink(func(realmtrace.Summary) {})
+	var eventsMu sync.Mutex
+	var events []string
+	realmtrace.SetEventSink(func(e string) {
+		eventsMu.Lock()
+		events = append(events, e)
+		eventsMu.Unlock()
+	})
+	t.Cleanup(func() {
+		realmtrace.SetSummarySink(nil)
+		realmtrace.SetEventSink(nil)
+		realmtrace.ResetFirstResponse("trojan-realm-out")
+	})
+
 	// --- the KERNEL Trojan outbound under test ---
 	outboundCtx := realmtest.ServicesContext(ctx)
 	ob, err := trojan.NewOutbound(outboundCtx, nil, realmtest.Logger(), "trojan-realm-out", option.TrojanOutboundOptions{
@@ -87,6 +105,12 @@ func TestTrojanRealmOutboundEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = common.Close(ob) })
 
+	// TCP 系每条连接各建一次住宅连接:先建一条不读(像首探的 DNS 连接),再建一条读响应。
+	first, err := ob.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(target.String()))
+	if err != nil {
+		t.Fatalf("kernel outbound DialContext (first): %v", err)
+	}
+	defer first.Close()
 	conn, err := ob.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(target.String()))
 	if err != nil {
 		t.Fatalf("kernel outbound DialContext: %v", err)
@@ -105,4 +129,17 @@ func TestTrojanRealmOutboundEndToEnd(t *testing.T) {
 		t.Fatalf("egress round-trip got %q want PING", got)
 	}
 	t.Logf("kernel Trojan-realm outbound round-trip OK: ping -> %s", got)
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	var firstResponse []string
+	for _, e := range events {
+		if strings.Contains(e, `"kind":"first_response"`) {
+			firstResponse = append(firstResponse, e)
+		}
+	}
+	if len(firstResponse) != 1 || !strings.Contains(firstResponse[0], `"realm_dials_before_first_response":2`) {
+		t.Fatalf("first_response events = %v, want one with 2 dials", firstResponse)
+	}
+	t.Logf("first_response: %s", firstResponse[0])
 }

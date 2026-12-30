@@ -2,6 +2,7 @@ package shadowsocks
 
 import (
 	"context"
+	otunrealmlib "github.com/sagernet/sing-box/transport/realm"
 	"net"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -156,6 +157,7 @@ func (h *Outbound) InterfaceUpdated() {
 	if h.realm != nil {
 		// 换网后重新试打洞(#15 第 1 条)。
 		h.realm.preference.Reset()
+		otunrealmlib.ResetFirstResponse(h.realm.outboundTag)
 	}
 	if h.multiplexDialer != nil {
 		h.multiplexDialer.Reset()

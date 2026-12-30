@@ -2,6 +2,7 @@ package trojan
 
 import (
 	"context"
+	otunrealmlib "github.com/sagernet/sing-box/transport/realm"
 	"net"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -141,6 +142,7 @@ func (h *Outbound) InterfaceUpdated() {
 		// independently. Only the punch-failure streak is reset: a new network
 		// may punch fine (#15 item 1).
 		h.realm.preference.Reset()
+		otunrealmlib.ResetFirstResponse(h.realm.outboundTag)
 		return
 	}
 	if h.transport != nil {

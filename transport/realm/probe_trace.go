@@ -472,6 +472,21 @@ func (t *Trace) Fail(stage FailStage, err error) {
 	t.Stages.TotalMs = msSince(t.start)
 }
 
+// firstResponseInfo 给 first_response 窗口用(见 first_response.go)。
+// failed:最终没建成(final_fail_stage 非空)。totalMs 没记到时按现在算。
+func (t *Trace) firstResponseInfo() (outbound, realmID, protocol string, start time.Time, totalMs int64, failed bool) {
+	if t == nil {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	totalMs = time.Since(t.start).Milliseconds()
+	if t.Stages.TotalMs != nil {
+		totalMs = *t.Stages.TotalMs
+	}
+	return t.Outbound, t.RealmID, t.Protocol, t.start, totalMs, t.FinalFailStage != ""
+}
+
 // MarshalJSON 输出埋点快照。
 func (t *Trace) MarshalJSON() ([]byte, error) {
 	if t == nil {

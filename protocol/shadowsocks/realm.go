@@ -91,7 +91,11 @@ func (d *realmDialer) DialConn(ctx context.Context, destination M.Socksaddr) (ne
 		_ = overlayConn.Close()
 		return nil, err
 	}
-	return &realmStreamConn{Conn: stream, overlay: overlayConn}, nil
+	return &realmStreamConn{
+		Conn:          stream,
+		overlay:       overlayConn,
+		firstResponse: otunrealmlib.NewFirstResponseHook(d.realmConfig.Logger, d.outboundTag),
+	}, nil
 }
 
 // realmStreamConn ties the SS stream lifetime to its owning overlay conn
@@ -99,6 +103,14 @@ func (d *realmDialer) DialConn(ctx context.Context, destination M.Socksaddr) (ne
 type realmStreamConn struct {
 	net.Conn
 	overlay *otunss.Client
+	// firstResponse:出站第一次读到响应时上报 first_response(service-quality #60);窗口关了为 nil。
+	firstResponse *otunrealmlib.FirstResponseHook
+}
+
+func (c *realmStreamConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.firstResponse.Read(n)
+	return n, err
 }
 
 func (c *realmStreamConn) Close() error {

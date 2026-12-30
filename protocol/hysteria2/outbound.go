@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/tuic"
+	realmtrace "github.com/sagernet/sing-box/transport/realm"
 	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing-quic/hysteria2"
@@ -195,7 +196,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.client.DialConn(hysteria2.ContextWithFlowClass(ctx, classifyFlow(ctx, destination)), destination)
+		conn, err := h.client.DialConn(hysteria2.ContextWithFlowClass(ctx, classifyFlow(ctx, destination)), destination)
+		if err != nil {
+			return nil, err
+		}
+		return h.wrapFirstResponse(conn), nil
 	case N.NetworkUDP:
 		conn, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -214,6 +219,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 func (h *Outbound) InterfaceUpdated() {
 	h.client.ForgetRelayFailures()
+	realmtrace.ResetFirstResponse(h.Tag())
 	h.client.ResetConnection(E.New("network changed"))
 }
 
@@ -222,6 +228,7 @@ func (h *Outbound) ResetRealm() bool {
 	if !h.realm {
 		return false
 	}
+	realmtrace.ResetFirstResponse(h.Tag())
 	h.client.ResetConnection(E.New(hysteria2.AppResetMessage))
 	return true
 }
