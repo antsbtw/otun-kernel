@@ -146,7 +146,7 @@ func writeRule(writer varbin.Writer, rule option.HeadlessRule, generateVersion u
 	case C.RuleTypeLogical:
 		return writeLogicalRule(writer, rule.LogicalOptions, generateVersion)
 	default:
-		panic("unknown rule type: " + rule.Type)
+		return E.New("unknown rule type: ", rule.Type)
 	}
 }
 
@@ -681,7 +681,7 @@ func writeLogicalRule(writer varbin.Writer, logicalRule option.LogicalHeadlessRu
 	case C.LogicalTypeOr:
 		err = binary.Write(writer, binary.BigEndian, uint8(1))
 	default:
-		panic("unknown logical mode: " + logicalRule.Mode)
+		return E.New("unknown logical mode: ", logicalRule.Mode)
 	}
 	if err != nil {
 		return err

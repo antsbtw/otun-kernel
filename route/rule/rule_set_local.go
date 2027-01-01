@@ -83,7 +83,7 @@ func (s *LocalRuleSet) Name() string {
 }
 
 func (s *LocalRuleSet) String() string {
-	return strings.Join(F.MapToString(s.rules), " ")
+	return strings.Join(F.MapToString(s.currentRules()), " ")
 }
 
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -115,6 +115,7 @@ func (s *LocalRuleSet) reloadFile(path string) error {
 			return err
 		}
 		ruleSet, err = srs.Read(setFile, false)
+		setFile.Close()
 		if err != nil {
 			return err
 		}
@@ -157,6 +158,19 @@ func (s *LocalRuleSet) PostStart() error {
 	return nil
 }
 
+// currentRules 取当前规则列表。重载只整体替换切片、不改内容，所以取出后可以不持锁遍历。
+func (s *LocalRuleSet) currentRules() []adapter.HeadlessRule {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.rules
+}
+
+func (s *LocalRuleSet) clearRules() {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.rules = nil
+}
+
 func (s *LocalRuleSet) Metadata() adapter.RuleSetMetadata {
 	s.access.RLock()
 	defer s.access.RUnlock()
@@ -181,7 +195,7 @@ func (s *LocalRuleSet) DecRef() {
 
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.rules = nil
+		s.clearRules()
 	}
 }
 
@@ -198,7 +212,7 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
-	s.rules = nil
+	s.clearRules()
 	return common.Close(common.PtrOrNil(s.watcher))
 }
 
@@ -212,7 +226,7 @@ func (s *LocalRuleSet) matchStates(metadata *adapter.InboundContext) ruleMatchSt
 
 func (s *LocalRuleSet) matchStatesWithBase(metadata *adapter.InboundContext, base ruleMatchState) ruleMatchStateSet {
 	var stateSet ruleMatchStateSet
-	for _, rule := range s.rules {
+	for _, rule := range s.currentRules() {
 		nestedMetadata := *metadata
 		nestedMetadata.ResetRuleMatchCache()
 		stateSet = stateSet.merge(matchHeadlessRuleStatesWithBase(rule, &nestedMetadata, base))

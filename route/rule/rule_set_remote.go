@@ -77,7 +77,7 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	return strings.Join(F.MapToString(s.rules), " ")
+	return strings.Join(F.MapToString(s.currentRules()), " ")
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -158,6 +158,19 @@ func (s *RemoteRuleSet) PostStart() error {
 	return nil
 }
 
+// currentRules 取当前规则列表。重载只整体替换切片、不改内容，所以取出后可以不持锁遍历。
+func (s *RemoteRuleSet) currentRules() []adapter.HeadlessRule {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.rules
+}
+
+func (s *RemoteRuleSet) clearRules() {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.rules = nil
+}
+
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
 	s.access.RLock()
 	defer s.access.RUnlock()
@@ -182,7 +195,7 @@ func (s *RemoteRuleSet) DecRef() {
 
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.rules = nil
+		s.clearRules()
 	}
 }
 
@@ -264,7 +277,7 @@ func (s *RemoteRuleSet) updateOnce() {
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.options.Tag, ": ", err)
 	} else if s.refs.Load() == 0 {
-		s.rules = nil
+		s.clearRules()
 	}
 }
 
@@ -357,7 +370,7 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.rules = nil
+	s.clearRules()
 	s.cancel()
 	if s.updateTicker != nil {
 		s.updateTicker.Stop()
@@ -375,7 +388,7 @@ func (s *RemoteRuleSet) matchStates(metadata *adapter.InboundContext) ruleMatchS
 
 func (s *RemoteRuleSet) matchStatesWithBase(metadata *adapter.InboundContext, base ruleMatchState) ruleMatchStateSet {
 	var stateSet ruleMatchStateSet
-	for _, rule := range s.rules {
+	for _, rule := range s.currentRules() {
 		nestedMetadata := *metadata
 		nestedMetadata.ResetRuleMatchCache()
 		stateSet = stateSet.merge(matchHeadlessRuleStatesWithBase(rule, &nestedMetadata, base))
